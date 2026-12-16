@@ -95,9 +95,30 @@ const openSettings: WatermarkEntry = {
 	icon: registerIcon('watermark-settings', Codicon.settings, localize('watermark.settingsIcon', "Icon for opening settings in the editor watermark."))
 };
 
+const newAutoLuaProject: WatermarkEntry = {
+	text: localize('watermark.autolua2NewProject', "新建 AutoLua2 项目"), id: 'autolua2.project.create',
+	icon: registerIcon('watermark-autolua2-new', Codicon.newFolder, localize('watermark.autolua2NewIcon', "Icon for creating an AutoLua2 project."))
+};
+const openColorAssistant: WatermarkEntry = {
+	text: localize('watermark.autolua2ColorAssistant', "打开图色助手"), id: 'autolua2.colorAssistant.open',
+	icon: registerIcon('watermark-autolua2-color', Codicon.symbolColor, localize('watermark.autolua2ColorIcon', "Icon for opening the AutoLua2 Color Assistant."))
+};
+const runAutoLuaProject: WatermarkEntry = {
+	text: localize('watermark.autolua2RunProject', "运行当前 AutoLua2 项目"), id: 'autolua2.script.runProject',
+	icon: registerIcon('watermark-autolua2-run', Codicon.play, localize('watermark.autolua2RunIcon', "Icon for running the active AutoLua2 project."))
+};
+const discoverAutoLuaDevices: WatermarkEntry = {
+	text: localize('watermark.autolua2Discover', "扫描/添加 AutoLua2 设备"), id: 'autolua2.device.selectActive',
+	icon: registerIcon('watermark-autolua2-device', Codicon.deviceMobile, localize('watermark.autolua2DeviceIcon', "Icon for selecting an AutoLua2 device."))
+};
+
 const baseEntries: WatermarkEntry[] = [
-	openChat,
+	newAutoLuaProject,
+	openColorAssistant,
+	runAutoLuaProject,
+	discoverAutoLuaDevices,
 	showCommands,
+	openChat,
 ];
 
 const emptyWindowEntries: WatermarkEntry[] = coalesce([

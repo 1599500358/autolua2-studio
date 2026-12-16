@@ -263,15 +263,15 @@ export const VIEW_CONTAINER: ViewContainer = viewContainerRegistry.registerViewC
 	icon: explorerViewIcon,
 	alwaysUseContainerInfo: true,
 	hideIfEmpty: true,
-	order: 0,
+	order: 1,
 	openCommandActionDescriptor: {
 		id: VIEWLET_ID,
 		title: localize2('explore', "Explorer"),
 		mnemonicTitle: localize({ key: 'miViewExplorer', comment: ['&& denotes a mnemonic'] }, "&&Explorer"),
-		keybindings: { primary: KeyMod.CtrlCmd | KeyMod.Shift | KeyCode.KeyE },
-		order: 0
+		keybindings: { primary: KeyMod.CtrlCmd | KeyCode.KeyE | KeyMod.Shift },
+		order: 1
 	},
-}, ViewContainerLocation.Sidebar, { isDefault: true });
+}, ViewContainerLocation.Sidebar, { isDefault: false });
 
 const openFolder = localize('openFolder', "Open Folder");
 const addAFolder = localize('addAFolder', "add a folder");

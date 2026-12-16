@@ -1,0 +1,187 @@
+{
+  "AutoLua2 findFeature": {
+    "prefix": "al-findfeature",
+    "body": [
+      "local ${1:x}, ${2:y} = findFeature(${3:0}, ${4:0}, ${5:719}, ${6:1279}, \"${7:0|0|FFFFFF-101010}\", ${8:0.9}, FindOrder.LEFT_RIGHT_UP_DOWN)",
+      "if ${1:x} ~= -1 then",
+      "    $0",
+      "end"
+    ],
+    "description": "多点找色 (findFeature，注意 sim 在 0..1，坐标闭区间)"
+  },
+  "AutoLua2 findFeature and tap": {
+    "prefix": "al-findfeature-tap",
+    "body": [
+      "local ${1:x}, ${2:y} = findFeature(${3:0}, ${4:0}, ${5:719}, ${6:1279}, \"${7:0|0|FFFFFF-101010}\", ${8:0.9}, FindOrder.LEFT_RIGHT_UP_DOWN)",
+      "if ${1:x} ~= -1 then",
+      "    tap(${1:x}, ${2:y})",
+      "    sleep(${9:300})",
+      "end"
+    ],
+    "description": "多点找色命中后点击"
+  },
+  "AutoLua2 findColor": {
+    "prefix": "al-findcolor",
+    "body": [
+      "local ${1:x}, ${2:y} = findColor(${3:0}, ${4:0}, ${5:719}, ${6:1279}, \"${7:FFFFFF-101010}\", ${8:0.9}, FindOrder.LEFT_RIGHT_UP_DOWN)",
+      "if ${1:x} ~= -1 then",
+      "    $0",
+      "end"
+    ],
+    "description": "单色找色 (支持 -偏色 与 |备选色)"
+  },
+  "AutoLua2 isFeature": {
+    "prefix": "al-isfeature",
+    "body": [
+      "if isFeature(\"${1:100|200|FFFFFF-101010,110|205|000000-101010}\", ${2:0.9}) then",
+      "    $0",
+      "end"
+    ],
+    "description": "多点绝对坐标比色 (注意引擎系数为 255，比 findFeature 严格 3 倍)"
+  },
+  "AutoLua2 keepScreen block": {
+    "prefix": "al-keepscreen",
+    "body": [
+      "if isChangeDirection() then resetScreen(0, 0) end",
+      "updateAndKeepScreen()",
+      "$0",
+      "keepScreen(false)"
+    ],
+    "description": "锁定当前帧批量找色（减少重复截屏开销）"
+  },
+  "AutoLua2 tap": {
+    "prefix": "al-tap",
+    "body": [
+      "tap(${1:x}, ${2:y}${3:, 120})",
+      "sleep(${4:250})"
+    ],
+    "description": "点击坐标并等待"
+  },
+  "AutoLua2 swipe via createPointer": {
+    "prefix": "al-swipe-ptr",
+    "body": [
+      "local function ${1:swipeSmooth}(x1, y1, x2, y2, durMs)",
+      "    local steps = math.max(4, math.min(60, math.floor((durMs or 300) / 20)))",
+      "    local stepMs = math.max(10, math.floor((durMs or 300) / steps))",
+      "    local p = createPointer()",
+      "    local ok, err = pcall(function()",
+      "        p.x, p.y = x1, y1",
+      "        p:sync()",
+      "        for i = 1, steps do",
+      "            sleep(stepMs)",
+      "            local t = i / steps",
+      "            p.x = x1 + (x2 - x1) * t",
+      "            p.y = y1 + (y2 - y1) * t",
+      "            p:sync()",
+      "        end",
+      "        sleep(20)",
+      "        p:up()",
+      "    end)",
+      "    if not ok then",
+      "        pcall(function() p:up() end)",
+      "        if tostring(err):find(\"interrupt\", 1, true) then error(err) end",
+      "    end",
+      "end"
+    ],
+    "description": "基于 createPointer 的可靠滑动（内置 swipe() 在上游引擎为空实现）"
+  },
+  "AutoLua2 saveScreen": {
+    "prefix": "al-savescreen",
+    "body": [
+      "updateScreen()",
+      "saveScreen(${1:0}, ${2:0}, ${3:x2 + 1}, ${4:y2 + 1}, (ROOT_DIR or \"\") .. \"res/${5:cap.png}\", \"png\")"
+    ],
+    "description": "截图保存为 PNG（注意 saveScreen 为左闭右开区间，仅支持 png）"
+  },
+  "AutoLua2 OCR recognizeFile": {
+    "prefix": "al-ocr",
+    "body": [
+      "updateScreen()",
+      "local ${1:imgPath} = (ROOT_DIR or \"\") .. \"res/_ocr_tmp.png\"",
+      "saveScreen(${2:0}, ${3:0}, ${4:300}, ${5:120}, ${1:imgPath}, \"png\")",
+      "local ${6:rawJson} = Ocr and Ocr:recognizeFile(${1:imgPath}, 8, 255, 255, 255) or \"[]\"",
+      "print(${6:rawJson})"
+    ],
+    "description": "使用 ML Kit 中文 OCR 识别区域文字"
+  },
+  "AutoLua2 HTTP GET": {
+    "prefix": "al-http-get",
+    "body": [
+      "local ${1:res} = Http:get(\"${2:https://example.com/api}\", ${3:15}, \"${4:}\")",
+      "local ${5:body}, ${6:code} = ${1:res}[1], tonumber(${1:res}[2])",
+      "$0"
+    ],
+    "description": "发起 HTTP GET 请求（返回 {body, statusCodeStr}）"
+  },
+  "AutoLua2 HTTP POST": {
+    "prefix": "al-http-post",
+    "body": [
+      "local ${1:res} = Http:post(\"${2:https://example.com/api}\", '${3:{\"key\":\"val\"}}', ${4:15}, \"${5:Content-Type: application/json}\")",
+      "local ${6:body}, ${7:code} = ${1:res}[1], tonumber(${1:res}[2])",
+      "$0"
+    ],
+    "description": "发起 HTTP POST 请求（返回 {body, statusCodeStr}）"
+  },
+  "AutoLua2 UiSelector findOne": {
+    "prefix": "al-ui-find",
+    "body": [
+      "local ${1:root} = getRootInActiveWindow()",
+      "if ${1:root} then",
+      "    local ok, ${2:node} = pcall(function()",
+      "        return ${1:root}:findOne(UiSelector():text(\"${3:确定}\"):clickable(true))",
+      "    end)",
+      "    if ok and ${2:node} then",
+      "        local b = ${2:node}.bounds",
+      "        tap((b[1] + b[3]) // 2, (b[2] + b[4]) // 2)",
+      "    end",
+      "end"
+    ],
+    "description": "使用 UiSelector 查找无障碍节点并点击中心（已包裹 pcall 防 NPE）"
+  },
+  "AutoLua2 OnStop lifecycle": {
+    "prefix": "al-onstop",
+    "body": [
+      "function OnStop()",
+      "    pcall(function() keepScreen(false) end)",
+      "    print(\"脚本已停止并清理资源\")",
+      "    $0",
+      "end"
+    ],
+    "description": "脚本正常结束或被中断时自动调用的清理钩子"
+  },
+  "AutoLua2 blocking showUI": {
+    "prefix": "al-showui",
+    "body": [
+      "if UI then",
+      "    local reqId = tostring(os.time())",
+      "    local okOpen, status = pcall(function() return UI:openProjectUi(reqId) end)",
+      "    if okOpen and status == \"opened\" then",
+      "        while true do",
+      "            local okWait, res = pcall(function() return UI:takeSignal(\"project_ui_result_\" .. reqId, 1500) end)",
+      "            if not okWait or res == \"cancel\" then error(\"interrupt\") end",
+      "            if res == \"ok\" then break end",
+      "            sleep(1)",
+      "        end",
+      "    end",
+      "end"
+    ],
+    "description": "脚本运行时阻塞弹出 ui/main.lua 配置界面（点击启动继续，取消/停止中断）"
+  },
+  "AutoLua2 MLN Switch row": {
+    "prefix": "al-mln-switch",
+    "body": [
+      "local ${1:row} = LinearLayout(LinearType.HORIZONTAL)",
+      "${1:row}:width(MeasurementType.MATCH_PARENT):height(44):marginBottom(10)",
+      "local ${2:lbl} = Label():text(\"${3:功能开关}\"):fontSize(15):weight(1):setGravity(Gravity.CENTER_VERTICAL)",
+      "local ${4:sw} = Switch()",
+      "${4:sw}:setOn(config.${5:flag} == \"true\")",
+      "${4:sw}:setSwitchChangedCallback(function(isOn)",
+      "    config.${5:flag} = isOn and \"true\" or \"false\"",
+      "    saveConfig()",
+      "end)",
+      "${1:row}:addView(${2:lbl}):addView(${4:sw})",
+      "container:addView(${1:row})"
+    ],
+    "description": "MLN Lite 界面水平开关行组件"
+  }
+}

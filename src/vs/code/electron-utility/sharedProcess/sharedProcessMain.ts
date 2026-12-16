@@ -155,6 +155,8 @@ import { AgentNetworkFilterService } from '../../../platform/networkFilter/commo
 import { ILocalGitService } from '../../../platform/git/common/localGitService.js';
 import { LocalGitService } from '../../../platform/git/node/localGitService.js';
 import { registerGitHubChannel } from '../../../platform/github/common/remote/ipcServer.js';
+import { AUTOLUA2_CHANNEL_NAME, IAutoLua2BackendService } from '../../../platform/autolua2/common/autolua2.js';
+import { AutoLua2BackendService } from '../../../platform/autolua2/node/autolua2BackendService.js';
 
 class SharedProcessMain extends Disposable implements IClientConnectionFilter {
 
@@ -446,6 +448,9 @@ class SharedProcessMain extends Disposable implements IClientConnectionFilter {
 		// Tunnel Agent Host
 		services.set(ITunnelAgentHostMainService, new SyncDescriptor(TunnelAgentHostMainService, undefined, true));
 
+		// AutoLua2 Studio Backend
+		services.set(IAutoLua2BackendService, new SyncDescriptor(AutoLua2BackendService, undefined, true));
+
 		return new InstantiationService(services);
 	}
 
@@ -546,6 +551,10 @@ class SharedProcessMain extends Disposable implements IClientConnectionFilter {
 		// Tunnel Agent Host
 		const tunnelAgentHostChannel = ProxyChannel.fromService(accessor.get(ITunnelAgentHostMainService), this._store);
 		this.server.registerChannel(TUNNEL_AGENT_HOST_CHANNEL, tunnelAgentHostChannel);
+
+		// AutoLua2 Studio Backend
+		const autoLua2Channel = ProxyChannel.fromService(accessor.get(IAutoLua2BackendService), this._store);
+		this.server.registerChannel(AUTOLUA2_CHANNEL_NAME, autoLua2Channel);
 
 	}
 

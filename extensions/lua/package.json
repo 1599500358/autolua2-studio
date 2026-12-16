@@ -35,6 +35,69 @@
           "comment.line.double-dash.doc.lua": "other"
         }
       }
+    ],
+    "snippets": [
+      {
+        "language": "lua",
+        "path": "./snippets/autolua2.json"
+      }
+    ],
+    "breakpoints": [
+      {
+        "language": "lua"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "autolua2",
+        "label": "AutoLua2 Remote Debug",
+        "languages": [
+          "lua"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": ["project", "file", "ui", "project+ui"],
+                "default": "project",
+                "description": "调试模式：project / file / ui / project+ui"
+              },
+              "projectPath": { "type": "string", "description": "项目根目录（留空使用当前活动项目）" },
+              "program": { "type": "string", "default": "${file}", "description": "file 模式运行的 Lua 文件" },
+              "deviceId": { "type": "string", "description": "目标设备 ID（留空使用当前活动设备）" },
+              "host": { "type": "string", "description": "可选：直连设备 IP" },
+              "port": { "type": "integer", "default": 8176, "description": "调试端口" },
+              "token": { "type": "string", "default": "AutoLuaByLiZhi", "description": "调试认证令牌" },
+              "enableBreakpoints": { "type": "boolean", "default": true, "description": "启用 Lua 5.4 远程断点与单步调试" },
+              "stopOnEntry": { "type": "boolean", "default": false, "description": "是否在入口首行暂停" }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "autolua2",
+            "request": "launch",
+            "name": "AutoLua2: 调试当前项目",
+            "mode": "project",
+            "enableBreakpoints": true
+          },
+          {
+            "type": "autolua2",
+            "request": "launch",
+            "name": "AutoLua2: 运行当前 Lua 文件",
+            "mode": "file",
+            "program": "${file}",
+            "enableBreakpoints": true
+          },
+          {
+            "type": "autolua2",
+            "request": "launch",
+            "name": "AutoLua2: UI 热重载调试",
+            "mode": "ui"
+          }
+        ]
+      }
     ]
   },
   "repository": {

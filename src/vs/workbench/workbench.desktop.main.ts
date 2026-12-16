@@ -103,6 +103,7 @@ import '../platform/agentHost/browser/agentHostEnablementService.js';
 import './services/browserView/electron-browser/playwrightWorkbenchService.js';
 import './services/process/electron-browser/processService.js';
 import './services/power/electron-browser/powerService.js';
+import '../platform/autolua2/electron-browser/autolua2Service.js';
 
 import { registerSingleton } from '../platform/instantiation/common/extensions.js';
 import { IUserDataInitializationService, UserDataInitializationService } from './services/userData/browser/userDataInit.js';
@@ -228,6 +229,9 @@ import './contrib/keybindingsExport/electron-browser/keybindingsExport.contribut
 
 // System-wide (OS global) Keybindings
 import './contrib/keybindings/electron-browser/systemWideKeybindings.contribution.js';
+
+// AutoLua2 Studio (Native Workbench Core)
+import './contrib/autolua2/browser/autoLua2.contribution.js';
 
 //#endregion
 
