@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-17T14:01:00.901Z",
+  "templates": [
+    {
+      "id": "release-arm64-v8a-noocr",
+      "file": "standalone-release-arm64-v8a-noocr.apk",
+      "abi": "arm64-v8a",
+      "abis": [
+        "arm64-v8a"
+      ],
+      "includeOcr": false,
+      "variant": "release",
+      "placeholderPackage": "com.autolua.template.standalone",
+      "placeholderAppName": "AutoLuaTemplate",
+      "placeholderProjectName": "autolua_template",
+      "launcherIconEntry": "res/F4.png",
+      "bytes": 4258151,
+      "sha256": "af05da247e7bdbb8452a835b35ee1eda291b4641f02f707428ff689c4eb53d26",
+      "builtAt": "2026-12-17T13:56:43.003Z"
+    },
+    {
+      "id": "release-x86_64-noocr",
+      "file": "standalone-release-x86_64-noocr.apk",
+      "abi": "x86_64",
+      "abis": [
+        "x86_64"
+      ],
+      "includeOcr": false,
+      "variant": "release",
+      "placeholderPackage": "com.autolua.template.standalone",
+      "placeholderAppName": "AutoLuaTemplate",
+      "placeholderProjectName": "autolua_template",
+      "launcherIconEntry": "res/F4.png",
+      "bytes": 4349454,
+      "sha256": "2beeaacddd0ea1ec67111639c3a04bc0a345d08039e64387c1385e4dc56201af",
+      "builtAt": "2026-12-17T14:01:00.901Z"
+    }
+  ]
+}

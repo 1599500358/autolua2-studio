@@ -85,17 +85,18 @@ interface LoadedImage {
 	rgba: RgbaImage;
 }
 
-type ToolKind = 'pick' | 'rect' | 'crop' | 'pan';
+type ToolKind = 'pick' | 'rect' | 'crop' | 'pan' | 'remote';
 type HandleKind = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'move';
 
 interface DragState {
-	kind: 'pan' | 'rect-new' | 'rect-edit' | 'crop' | 'pick-or-rect';
+	kind: 'pan' | 'rect-new' | 'rect-edit' | 'crop' | 'pick-or-rect' | 'remote';
 	startClientX: number;
 	startClientY: number;
 	startPanX: number;
 	startPanY: number;
 	startImgX: number;
 	startImgY: number;
+	startTimeMs?: number;
 	curImgX?: number;
 	curImgY?: number;
 	draggingRect?: boolean;
@@ -220,6 +221,8 @@ export class ColorAssistantEditorPane extends EditorPane {
 	private codeOutput!: HTMLTextAreaElement;
 
 	// Center stage (SGH Panel_2)
+	private btnLiveMirror!: HTMLButtonElement;
+	private remoteBar!: HTMLElement;
 	private autoRefreshSelect!: HTMLSelectElement;
 	private readonly toolBtns = new Map<ToolKind, HTMLButtonElement>();
 	private zoomLabel!: HTMLSpanElement;
@@ -243,6 +246,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 	private loupeStabEl!: HTMLSpanElement;
 	private cropBar!: HTMLElement;
 	private cropInfo!: HTMLSpanElement;
+	private cropTransparentCheck!: HTMLInputElement;
 	private cursorStatus!: HTMLSpanElement;
 	private imageStatus!: HTMLSpanElement;
 	private captureStatus!: HTMLSpanElement;
@@ -277,6 +281,10 @@ export class ColorAssistantEditorPane extends EditorPane {
 	private matchHits!: HTMLElement;
 	private matchPoints!: HTMLElement;
 	private batchResults!: HTMLElement;
+	private ocrPadInput!: HTMLInputElement;
+	private ocrPadColorInput!: HTMLInputElement;
+	private templateNameInput!: HTMLInputElement;
+	private templateThumb!: HTMLImageElement;
 	private remoteResult!: HTMLElement;
 
 	// Library tab
@@ -350,6 +358,10 @@ export class ColorAssistantEditorPane extends EditorPane {
 	private cursor: { x: number; y: number } | null = null;
 	private lastClientPos: { x: number; y: number } | null = null;
 	private autoRefreshTimer: number | null = null;
+	private liveMirrorActive = false;
+	private liveMirrorToken = 0;
+	private remoteOcrBoxes: Array<{ label: string; x: number; y: number; w: number; h: number }> = [];
+	private remoteImageHit: { x: number; y: number; w: number; h: number } | null = null;
 	private toastTimer: number | null = null;
 	private targetDeviceId: string | undefined;
 	private activeFeatureId = '';
@@ -627,6 +639,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 			['rect', '框选', '框选/拖拽编辑查找区域 ROI (W)'],
 			['crop', '裁图', '裁剪并保存 PNG 模板图 (E)'],
 			['pan', '平移', '抓手平移画布 (H / 空格拖拽 / 中键)'],
+			['remote', '遥控', '直接点击或拖拽滑动控制设备（无需确认框）(K)'],
 		];
 		for (const [kind, lbl, tip] of tools) {
 			const b = append(gTools, mkBtn(lbl, `.xs${kind === 'pick' ? '.active' : ''}`, tip));
@@ -650,6 +663,8 @@ export class ColorAssistantEditorPane extends EditorPane {
 
 		append(tb, $('.al2-ca-sep'));
 		const gExtra = append(tb, $('.al2-ca-group'));
+		this.btnLiveMirror = append(gExtra, mkBtn('实时投屏', '.xs', '自适应 JPEG 连续推流（单帧在途背压，不占用历史）'));
+		this.btnLiveMirror.addEventListener('click', () => this.toggleLiveMirror());
 		this.autoRefreshSelect = append(gExtra, $('select.al2-inp.al2-ca-mini-inp', { title: '定时刷新截图' })) as HTMLSelectElement;
 		for (const [v, t] of [['0', '刷新:关'], ['1000', '1s'], ['2000', '2s'], ['5000', '5s']]) {
 			append(this.autoRefreshSelect, mkOpt(v, t));
@@ -665,6 +680,22 @@ export class ColorAssistantEditorPane extends EditorPane {
 		append(tb, mkBtn('? 帮助', '.xs', '使用说明与快捷键 (? / F3)')).addEventListener('click', () => this.toggleHelpOverlay());
 		this.projectBadge = append(tb, $('span.al2-ca-badge')) as HTMLSpanElement;
 		this.projectBadge.textContent = '未选择项目';
+
+		// Remote key bar (shown in remote tool or live mirror)
+		this.remoteBar = append(stage, $('.al2-ca-remotebar.hidden'));
+		append(this.remoteBar, $('span.al2-muted')).textContent = '系统按键:';
+		const sysKeys: Array<[string, number]> = [
+			['返回', 4],
+			['主页', 3],
+			['多任务', 187],
+			['菜单', 82],
+			['音量+', 24],
+			['音量-', 25],
+			['电源', 26],
+		];
+		for (const [label, kc] of sysKeys) {
+			append(this.remoteBar, mkBtn(label, '.xs', `发送按键 KEYCODE ${kc}`)).addEventListener('click', () => void this.sendRemoteKey(kc, label));
+		}
 
 		// Main interactive canvas
 		this.canvasWrap = append(stage, $('.al2-ca-canvas-wrap', { tabindex: '0' }));
@@ -691,6 +722,9 @@ export class ColorAssistantEditorPane extends EditorPane {
 
 		this.cropBar = append(this.canvasWrap, $('.al2-ca-cropbar.hidden'));
 		this.cropInfo = append(this.cropBar, $('span')) as HTMLSpanElement;
+		const trLbl = append(this.cropBar, $('label.al2-row', { title: '以裁剪图四角颜色为背景色，容差 ±8 内置为透明（适合不规则图标找图）' }));
+		this.cropTransparentCheck = append(trLbl, $('input', { type: 'checkbox' })) as HTMLInputElement;
+		append(trLbl, $('span')).textContent = '四角吸色透明';
 		append(this.cropBar, mkBtn('保存到项目 res/', '.primary.xs')).addEventListener('click', () => void this.saveCrop(true));
 		append(this.cropBar, mkBtn('另存为...', '.xs')).addEventListener('click', () => void this.saveCrop(false));
 		append(this.cropBar, mkBtn('取消', '.xs')).addEventListener('click', () => this.clearCrop());
@@ -862,6 +896,23 @@ export class ColorAssistantEditorPane extends EditorPane {
 		const b4 = append(h4, $('.al2-row'));
 		append(b4, mkBtn('执行真机测试', '.xs')).addEventListener('click', () => void this.runRemoteTest());
 		append(b4, mkBtn('远程点击', '.xs')).addEventListener('click', () => void this.runRemoteTap());
+		const optsBox = append(c4, $('.al2-ca-remote-opts'));
+		const ocrRow = append(optsBox, $('.al2-row'));
+		append(ocrRow, $('span.al2-muted')).textContent = 'OCR 补边(px):';
+		this.ocrPadInput = append(ocrRow, $('input.al2-inp.al2-ca-mini-inp', { type: 'number', min: '0', max: '128', value: '0', title: '识别前四周留白像素' })) as HTMLInputElement;
+		this.ocrPadInput.style.width = '48px';
+		append(ocrRow, $('span.al2-muted')).textContent = '底色:';
+		this.ocrPadColorInput = append(ocrRow, $('input', { type: 'color', value: '#ffffff', title: 'OCR 补边填充颜色' })) as HTMLInputElement;
+		const tplRow = append(optsBox, $('.al2-row'));
+		append(tplRow, $('span.al2-muted')).textContent = '找图模板:';
+		this.templateNameInput = append(tplRow, $('input.al2-inp.al2-flex1', { type: 'text', placeholder: 'res/ 内文件名，如 btn.png' })) as HTMLInputElement;
+		this.templateNameInput.addEventListener('input', () => {
+			this.templateImageName = this.templateNameInput.value.trim();
+			this.maybeRegenerateCode();
+			void this.refreshTemplateThumb();
+		});
+		append(tplRow, mkBtn('选择', '.xs', '从项目 res/ 选择模板 PNG')).addEventListener('click', () => void this.pickTemplateImage());
+		this.templateThumb = append(tplRow, $('img.al2-ca-tpl-thumb.hidden', { alt: 'tpl' })) as HTMLImageElement;
 		this.remoteResult = append(c4, $('.al2-muted'));
 		this.remoteResult.textContent = '需要已连接设备且脚本处于空闲状态。';
 	}
@@ -1655,6 +1706,8 @@ export class ColorAssistantEditorPane extends EditorPane {
 		this.lastMatch = null;
 		this.lastMatchFromTest = false;
 		this.lastMatchFormat = undefined;
+		this.remoteOcrBoxes = [];
+		this.remoteImageHit = null;
 		if (this.hidePointsForMatchResult) {
 			this.hidePointsForMatchResult = false;
 			this.syncShowPointsButton();
@@ -1703,6 +1756,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 		this.tool = tool;
 		this.kbAnchor = null;
 		for (const [k, b] of this.toolBtns) { b.classList.toggle('active', k === tool); }
+		this.remoteBar.classList.toggle('hidden', tool !== 'remote' && !this.liveMirrorActive);
 		this.updateCursor();
 		if (tool !== 'crop' && this.cropRect) { this.clearCrop(); }
 		this.updateLoupe();
@@ -1718,6 +1772,10 @@ export class ColorAssistantEditorPane extends EditorPane {
 		if (handle) {
 			const map: Record<HandleKind, string> = { nw: 'nwse-resize', se: 'nwse-resize', ne: 'nesw-resize', sw: 'nesw-resize', n: 'ns-resize', s: 'ns-resize', e: 'ew-resize', w: 'ew-resize', move: 'move' };
 			this.canvasWrap.style.cursor = map[handle];
+			return;
+		}
+		if (this.tool === 'remote') {
+			this.canvasWrap.style.cursor = 'pointer';
 			return;
 		}
 		this.canvasWrap.style.cursor = 'crosshair';
@@ -2338,6 +2396,66 @@ export class ColorAssistantEditorPane extends EditorPane {
 			ctx.restore();
 		}
 
+		// Remote OCR bounding boxes overlay
+		if (this.remoteOcrBoxes.length > 0) {
+			ctx.save();
+			ctx.font = '11px "Microsoft YaHei", sans-serif';
+			ctx.textBaseline = 'bottom';
+			for (const box of this.remoteOcrBoxes) {
+				const tl = this.imageToScreen(box.x, box.y);
+				const br = this.imageToScreen(box.x + box.w, box.y + box.h);
+				ctx.strokeStyle = '#06b6d4';
+				ctx.lineWidth = 1.8;
+				ctx.strokeRect(tl.x, tl.y, Math.max(2, br.x - tl.x), Math.max(2, br.y - tl.y));
+				ctx.fillStyle = 'rgba(6,182,212,0.12)';
+				ctx.fillRect(tl.x, tl.y, Math.max(2, br.x - tl.x), Math.max(2, br.y - tl.y));
+				if (box.label) {
+					const tw = ctx.measureText(box.label).width;
+					const ly = Math.max(15, tl.y - 2);
+					ctx.fillStyle = 'rgba(8,51,68,0.88)';
+					ctx.fillRect(tl.x, ly - 14, tw + 8, 15);
+					ctx.fillStyle = '#67e8f9';
+					ctx.fillText(box.label, tl.x + 4, ly - 1);
+				}
+			}
+			ctx.restore();
+		}
+
+		// Remote findImage hit overlay
+		if (this.remoteImageHit) {
+			const h = this.remoteImageHit;
+			const tl = this.imageToScreen(h.x, h.y);
+			const br = this.imageToScreen(h.x + h.w, h.y + h.h);
+			ctx.save();
+			ctx.strokeStyle = '#10b981';
+			ctx.lineWidth = 2.4;
+			ctx.strokeRect(tl.x, tl.y, Math.max(6, br.x - tl.x), Math.max(6, br.y - tl.y));
+			ctx.fillStyle = 'rgba(16,185,129,0.16)';
+			ctx.fillRect(tl.x, tl.y, Math.max(6, br.x - tl.x), Math.max(6, br.y - tl.y));
+			ctx.restore();
+		}
+
+		// Remote swipe drag preview
+		if (this.drag?.kind === 'remote' && this.drag.curImgX !== undefined && this.drag.curImgY !== undefined) {
+			const sp = this.imageToScreen(this.drag.startImgX + 0.5, this.drag.startImgY + 0.5);
+			const ep = this.imageToScreen(this.drag.curImgX + 0.5, this.drag.curImgY + 0.5);
+			ctx.save();
+			ctx.strokeStyle = '#38bdf8';
+			ctx.lineWidth = 2.2;
+			ctx.setLineDash([5, 4]);
+			ctx.beginPath();
+			ctx.moveTo(sp.x, sp.y);
+			ctx.lineTo(ep.x, ep.y);
+			ctx.stroke();
+			ctx.setLineDash([]);
+			ctx.fillStyle = '#38bdf8';
+			ctx.beginPath();
+			ctx.arc(sp.x, sp.y, 4, 0, Math.PI * 2);
+			ctx.arc(ep.x, ep.y, 5, 0, Math.PI * 2);
+			ctx.fill();
+			ctx.restore();
+		}
+
 		if (this.isShowingPickedPoints()) {
 			const anchorId = this.points.find(p => p.enabled)?.id;
 			const showAnchorTag = isAnchorFormat(this.getFormat());
@@ -2437,7 +2555,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 		const img = this.getActiveImage();
 		const cur = this.cursor;
 		const isActivelyDragging = Boolean(this.drag && (this.drag.kind !== 'pick-or-rect' || this.drag.draggingRect));
-		if (!img || !cur || isActivelyDragging || cur.x < 0 || cur.y < 0 || cur.x >= img.width || cur.y >= img.height) {
+		if (!img || !cur || this.tool === 'remote' || isActivelyDragging || cur.x < 0 || cur.y < 0 || cur.x >= img.width || cur.y >= img.height) {
 			this.loupe.classList.add('hidden');
 			if (!img || !cur) { this.cursorStatus.textContent = '坐标: -'; }
 			return;
@@ -2565,6 +2683,21 @@ export class ColorAssistantEditorPane extends EditorPane {
 			this.updateLoupe();
 			this.scheduleRender();
 			this.mainCanvas.setPointerCapture(e.pointerId);
+		} else if (this.tool === 'remote') {
+			this.drag = {
+				kind: 'remote',
+				startClientX: e.clientX,
+				startClientY: e.clientY,
+				startPanX: this.panX,
+				startPanY: this.panY,
+				startImgX: cx,
+				startImgY: cy,
+				startTimeMs: Date.now(),
+				curImgX: cx,
+				curImgY: cy,
+			};
+			this.mainCanvas.setPointerCapture(e.pointerId);
+			this.scheduleRender();
 		}
 	}
 
@@ -2597,6 +2730,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 			}
 			if (d.kind === 'rect-new') { this.setRect({ x1: d.startImgX, y1: d.startImgY, x2: cx, y2: cy }, true, true); return; }
 			if (d.kind === 'crop') { this.cropRect = clampRect({ x1: d.startImgX, y1: d.startImgY, x2: cx, y2: cy }, img.width, img.height); this.updateCropBar(); this.scheduleRender(); return; }
+			if (d.kind === 'remote') { d.curImgX = cx; d.curImgY = cy; this.scheduleRender(); return; }
 			if (d.kind === 'rect-edit' && d.origRect && d.handle) {
 				const r = { ...d.origRect };
 				if (d.handle === 'move') {
@@ -2643,6 +2777,12 @@ export class ColorAssistantEditorPane extends EditorPane {
 			} else {
 				this.addOrReplacePoint(d.startImgX, d.startImgY);
 			}
+		} else if (d?.kind === 'remote' && img) {
+			const ex = d.curImgX ?? d.startImgX;
+			const ey = d.curImgY ?? d.startImgY;
+			const dist = Math.hypot(ex - d.startImgX, ey - d.startImgY);
+			const dur = Math.max(80, Math.min(1500, Date.now() - (d.startTimeMs ?? Date.now())));
+			void this.dispatchRemoteGesture(d.startImgX, d.startImgY, ex, ey, dist < 8, dur);
 		}
 		this.updateCursor();
 		this.updateLoupe();
@@ -2833,6 +2973,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 			case 'KeyW': consume(); this.setTool('rect'); break;
 			case 'KeyE': consume(); this.setTool('crop'); break;
 			case 'KeyH': consume(); this.setTool('pan'); break;
+			case 'KeyK': consume(); this.setTool('remote'); break;
 			case 'KeyG': consume(); this.toggleGrid(); break;
 			case 'KeyM': consume(); this.toggleMask(); break;
 			case 'KeyP': consume(); this.toggleShowPoints(); break;
@@ -3019,7 +3160,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 			const res = await this.service.backend.captureScreenshot(dev.id);
 			const now = new Date();
 			const label = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')} (${res.method.toUpperCase()})`;
-			this.decodeImage(label, `data:image/png;base64,${res.pngBase64}`);
+			this.decodeImage(label, `data:${res.mimeType ?? 'image/png'};base64,${res.pngBase64}`);
 			this.captureStatus.textContent = `截图成功 (${(res.bytes / 1024).toFixed(0)} KB · ${res.method})`;
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
@@ -3072,7 +3213,30 @@ export class ColorAssistantEditorPane extends EditorPane {
 		const w = r.x2 - r.x1 + 1;
 		const h = r.y2 - r.y1 + 1;
 		const c = makeOffscreen(this.window.document, w, h);
-		c.getContext('2d')!.drawImage(img.canvas, r.x1, r.y1, w, h, 0, 0, w, h);
+		const cctx = c.getContext('2d')!;
+		cctx.drawImage(img.canvas, r.x1, r.y1, w, h, 0, 0, w, h);
+		if (this.cropTransparentCheck?.checked) {
+			const idata = cctx.getImageData(0, 0, w, h);
+			const d = idata.data;
+			const corners = [
+				0,
+				(w - 1) * 4,
+				(h - 1) * w * 4,
+				((h - 1) * w + (w - 1)) * 4,
+			];
+			let bgR = 0, bgG = 0, bgB = 0;
+			for (const off of corners) { bgR += d[off]; bgG += d[off + 1]; bgB += d[off + 2]; }
+			bgR = Math.round(bgR / 4);
+			bgG = Math.round(bgG / 4);
+			bgB = Math.round(bgB / 4);
+			const tol = 8;
+			for (let i = 0; i < d.length; i += 4) {
+				if (Math.abs(d[i] - bgR) <= tol && Math.abs(d[i + 1] - bgG) <= tol && Math.abs(d[i + 2] - bgB) <= tol) {
+					d[i + 3] = 0;
+				}
+			}
+			cctx.putImageData(idata, 0, 0);
+		}
 		const dataUrl = c.toDataURL('image/png');
 		const fileName = `${(this.featNameInput.value.trim() || 'template').replace(/[^a-zA-Z0-9_\u4e00-\u9fa5]/g, '_')}.png`;
 		const proj = this.service.getActiveProject();
@@ -3089,6 +3253,9 @@ export class ColorAssistantEditorPane extends EditorPane {
 		if (dest) {
 			await this.service.backend.savePngBase64(dest, dataUrl);
 			this.templateImageName = baseNameFsPath(dest);
+			this.templateNameInput.value = this.templateImageName;
+			this.templateThumb.src = dataUrl;
+			this.templateThumb.classList.remove('hidden');
 			this.maybeRegenerateCode();
 			this.showToast(`已保存: ${this.templateImageName}`);
 			void this.service.refreshProjects();
@@ -3649,14 +3816,80 @@ export class ColorAssistantEditorPane extends EditorPane {
 
 	private async runRemoteTest(): Promise<void> {
 		const devId = this.deviceSelect.value || this.service.getActiveDevice()?.id;
+		const fmt = this.getFormat();
 		const activePts = this.points.filter(p => p.enabled);
-		if (!devId || activePts.length === 0) { this.showToast('需要选择设备并至少取 1 个点', 'warn'); return; }
+		this.remoteOcrBoxes = [];
+		this.remoteImageHit = null;
+		this.scheduleRender();
+		if (!devId) { this.showToast('请先选择目标设备', 'warn'); return; }
+		if (fmt !== 'autolua2-ocr' && fmt !== 'autolua2-findImage' && activePts.length === 0) {
+			this.showToast('需要选择设备并至少取 1 个点', 'warn');
+			return;
+		}
 		const img = this.getActiveImage();
+		const r = this.resolveEffectiveRect();
+
+		if (fmt === 'autolua2-ocr') {
+			const isFull = r.x1 === 0 && r.y1 === 0 && r.x2 === 0 && r.y2 === 0;
+			const sendRect = isFull && img ? { x1: 0, y1: 0, x2: img.width - 1, y2: img.height - 1 } : r;
+			const padPx = Math.max(0, Math.min(128, Number.parseInt(this.ocrPadInput.value, 10) || 0));
+			const hex = (this.ocrPadColorInput.value || '#ffffff').replace('#', '');
+			const parseByte = (s: string) => { const n = Number.parseInt(s, 16); return Number.isFinite(n) ? n : 255; };
+			const padRgb: [number, number, number] = [
+				parseByte(hex.slice(0, 2)),
+				parseByte(hex.slice(2, 4)),
+				parseByte(hex.slice(4, 6)),
+			];
+			this.remoteResult.textContent = '正在设备上执行 OCR 识别...';
+			const res = await this.service.runRemoteMatchTest(devId, {
+				x1: sendRect.x1, y1: sendRect.y1, x2: sendRect.x2, y2: sendRect.y2,
+				feature: '', absFeature: '', sim: 1, order: 4, mode: 'autolua2-ocr',
+				ocrPadPx: padPx, ocrPadRgb: padRgb,
+			});
+			this.remoteResult.className = `al2-mono ${res.ok ? 'al2-pill-ok' : 'al2-pill-fail'}`;
+			this.remoteResult.textContent = res.text;
+			if (res.ocrBoxes?.length) {
+				this.remoteOcrBoxes = res.ocrBoxes.map(b => ({
+					label: b.label,
+					x: b.x + sendRect.x1,
+					y: b.y + sendRect.y1,
+					w: b.w,
+					h: b.h,
+				}));
+				this.scheduleRender();
+			}
+			return;
+		}
+
+		if (fmt === 'autolua2-findImage') {
+			const tpl = this.templateNameInput.value.trim() || this.templateImageName;
+			if (!tpl) {
+				this.remoteResult.className = 'al2-mono al2-pill-fail';
+				this.remoteResult.textContent = '请先使用「裁图」保存或填写 res/ 内的模板 PNG 文件名。';
+				return;
+			}
+			const isFull = r.x1 === 0 && r.y1 === 0 && r.x2 === 0 && r.y2 === 0;
+			const sendRect = isFull && img ? { x1: 0, y1: 0, x2: img.width - 1, y2: img.height - 1 } : r;
+			this.remoteResult.textContent = `正在设备上执行找图 (${tpl})...`;
+			const res = await this.service.runRemoteMatchTest(devId, {
+				x1: sendRect.x1, y1: sendRect.y1, x2: sendRect.x2, y2: sendRect.y2,
+				feature: '', absFeature: '', sim: this.getSim(), order: this.getOrder(),
+				mode: 'autolua2-findImage', templatePath: tpl,
+			});
+			this.remoteResult.className = `al2-mono ${res.ok ? 'al2-pill-ok' : 'al2-pill-fail'}`;
+			this.remoteResult.textContent = res.text;
+			if (res.findImageHit) {
+				const tw = this.templateThumb.naturalWidth > 0 ? this.templateThumb.naturalWidth : 48;
+				const th = this.templateThumb.naturalHeight > 0 ? this.templateThumb.naturalHeight : 48;
+				this.remoteImageHit = { x: res.findImageHit.x, y: res.findImageHit.y, w: tw, h: th };
+				this.scheduleRender();
+			}
+			return;
+		}
+
 		const cast = this.getDefaultCast();
 		const sim = this.getSim();
 		const { feature, absFeature, firstColor } = buildFeatureStrings(activePts, cast);
-		const r = this.resolveEffectiveRect();
-		const fmt = this.getFormat();
 
 		let sendRect = r;
 		let sendFeature = feature;
@@ -3873,7 +4106,194 @@ export class ColorAssistantEditorPane extends EditorPane {
 		}
 	}
 
+	private async dispatchRemoteGesture(x1: number, y1: number, x2: number, y2: number, isTap: boolean, durationMs: number): Promise<void> {
+		const devId = this.deviceSelect.value || this.targetDeviceId || this.service.getActiveDevice()?.id;
+		if (!devId) { this.showToast('请先选择目标设备', 'warn'); return; }
+		try {
+			if (isTap) {
+				await this.service.backend.remoteTap(devId, x1, y1);
+				this.captureStatus.textContent = `遥控点击 (${x1}, ${y1})`;
+			} else {
+				await this.service.backend.remoteSwipe(devId, x1, y1, x2, y2, durationMs);
+				this.captureStatus.textContent = `遥控滑动 (${x1},${y1}) → (${x2},${y2}) ${durationMs}ms`;
+			}
+		} catch (err) {
+			this.showToast(`遥控失败: ${err instanceof Error ? err.message : String(err)}`, 'error');
+		}
+	}
+
+	private async sendRemoteKey(keyCode: number, label: string): Promise<void> {
+		const devId = this.deviceSelect.value || this.targetDeviceId || this.service.getActiveDevice()?.id;
+		if (!devId) { this.showToast('请先选择目标设备', 'warn'); return; }
+		try {
+			await this.service.backend.remoteKey(devId, keyCode);
+			this.captureStatus.textContent = `已发送按键: ${label} (${keyCode})`;
+		} catch (err) {
+			this.showToast(`按键失败: ${err instanceof Error ? err.message : String(err)}`, 'error');
+		}
+	}
+
+	private async pickTemplateImage(): Promise<void> {
+		const proj = this.service.getActiveProject();
+		const picked = await this.fileDialogService.showOpenDialog({
+			defaultUri: proj ? toFileUri(joinFsPath(proj.rootPath, 'res')) : undefined,
+			filters: [{ name: 'PNG 模板图', extensions: ['png'] }],
+			openLabel: '选择模板图',
+		});
+		if (!picked?.[0]) { return; }
+		const full = picked[0].fsPath;
+		let rel = baseNameFsPath(full);
+		if (proj) {
+			const resPrefix = `${joinFsPath(proj.rootPath, 'res').replace(/\\/g, '/').toLowerCase()}/`;
+			const norm = full.replace(/\\/g, '/');
+			if (norm.toLowerCase().startsWith(resPrefix)) {
+				rel = norm.slice(resPrefix.length);
+			}
+		}
+		this.templateImageName = rel;
+		this.templateNameInput.value = rel;
+		this.maybeRegenerateCode();
+		await this.refreshTemplateThumb(full);
+	}
+
+	private async refreshTemplateThumb(explicitPath?: string): Promise<void> {
+		const name = this.templateNameInput.value.trim();
+		const proj = this.service.getActiveProject();
+		const target = explicitPath ?? (proj && name ? joinFsPath(proj.rootPath, 'res', name) : undefined);
+		if (!target) {
+			this.templateThumb.classList.add('hidden');
+			return;
+		}
+		try {
+			const b64 = await this.service.backend.readFileBase64(target);
+			this.templateThumb.src = `data:image/png;base64,${b64}`;
+			this.templateThumb.classList.remove('hidden');
+		} catch {
+			this.templateThumb.classList.add('hidden');
+		}
+	}
+
+	private toggleLiveMirror(): void {
+		if (this.liveMirrorActive) {
+			this.stopLiveMirror();
+		} else {
+			void this.startLiveMirror();
+		}
+	}
+
+	private stopLiveMirror(): void {
+		if (!this.liveMirrorActive) { return; }
+		this.liveMirrorActive = false;
+		this.liveMirrorToken++;
+		this.btnLiveMirror.classList.remove('al2-ca-live-active');
+		this.btnLiveMirror.textContent = '实时投屏';
+		this.remoteBar.classList.toggle('hidden', this.tool !== 'remote');
+		this.captureStatus.textContent = '已停止实时投屏';
+	}
+
+	private updateLiveFrame(dataUrl: string): Promise<void> {
+		return new Promise(resolve => {
+			const el = new this.window.Image();
+			el.onload = () => {
+				const w = el.naturalWidth;
+				const h = el.naturalHeight;
+				const liveId = '__live_mirror__';
+				const existing = this.images.find(i => i.id === liveId);
+				if (existing) {
+					const sizeChanged = existing.width !== w || existing.height !== h;
+					if (sizeChanged) {
+						existing.canvas = makeOffscreen(this.window.document, w, h);
+						existing.width = w;
+						existing.height = h;
+					}
+					const ctx = existing.canvas.getContext('2d')!;
+					ctx.drawImage(el, 0, 0);
+					existing.rgba = { width: w, height: h, data: ctx.getImageData(0, 0, w, h).data };
+					existing.dataUrl = dataUrl;
+					if (this.activeImageId !== liveId) {
+						this.selectImage(liveId, sizeChanged);
+					} else {
+						this.diffCache = null;
+						this.maskCache = null;
+						this.imageStatus.textContent = `图像: 实时投屏 · ${w}×${h}`;
+						if (sizeChanged) { this.fitImageToView(); }
+						this.scheduleRender();
+					}
+				} else {
+					const c = makeOffscreen(this.window.document, w, h);
+					const ctx = c.getContext('2d')!;
+					ctx.drawImage(el, 0, 0);
+					const loaded: LoadedImage = {
+						id: liveId,
+						name: '实时投屏',
+						dataUrl,
+						width: w,
+						height: h,
+						canvas: c,
+						rgba: { width: w, height: h, data: ctx.getImageData(0, 0, w, h).data },
+					};
+					const had = Boolean(this.getActiveImage());
+					this.images.unshift(loaded);
+					this.selectImage(liveId, !had);
+				}
+				resolve();
+			};
+			el.onerror = () => resolve();
+			el.src = dataUrl;
+		});
+	}
+
+	private async startLiveMirror(): Promise<void> {
+		const devId = this.deviceSelect.value || this.targetDeviceId || this.service.getActiveDevice()?.id;
+		const dev = devId ? this.service.getDeviceById(devId) : undefined;
+		if (!dev) { this.showToast('没有可用设备，请先连接设备。', 'error'); return; }
+		if (this.autoRefreshTimer !== null) {
+			this.window.clearInterval(this.autoRefreshTimer);
+			this.autoRefreshTimer = null;
+			this.autoRefreshSelect.value = '0';
+		}
+		this.liveMirrorActive = true;
+		const token = ++this.liveMirrorToken;
+		this.btnLiveMirror.classList.add('al2-ca-live-active');
+		this.btnLiveMirror.textContent = '停止投屏';
+		this.remoteBar.classList.remove('hidden');
+		let errors = 0;
+		while (this.liveMirrorActive && this.liveMirrorToken === token) {
+			const t0 = performance.now();
+			try {
+				const res = await this.service.backend.captureScreenshot(dev.id, { format: 'jpeg', quality: 60, maxWidth: 0, preferDebug: true });
+				if (!this.liveMirrorActive || this.liveMirrorToken !== token) { break; }
+				errors = 0;
+				await this.updateLiveFrame(`data:${res.mimeType ?? 'image/jpeg'};base64,${res.pngBase64}`);
+				const dt = Math.max(1, performance.now() - t0);
+				const fps = (1000 / dt).toFixed(1);
+				this.captureStatus.textContent = `投屏中 ${fps} FPS · ${(res.bytes / 1024).toFixed(0)} KB · ${res.method}`;
+				if (dt < 40) {
+					await new Promise(r => this.window.setTimeout(r, 40 - dt));
+				}
+			} catch (err) {
+				errors++;
+				const msg = err instanceof Error ? err.message : String(err);
+				this.captureStatus.textContent = `投屏重试 (${errors}/3): ${msg}`;
+				if (errors >= 3) {
+					this.showToast(`实时投屏已停止: ${msg}`, 'error');
+					this.stopLiveMirror();
+					break;
+				}
+				await new Promise(r => this.window.setTimeout(r, 500));
+			}
+		}
+	}
+
+	protected override setEditorVisible(visible: boolean): void {
+		super.setEditorVisible(visible);
+		if (!visible) {
+			this.stopLiveMirror();
+		}
+	}
+
 	override dispose(): void {
+		this.stopLiveMirror();
 		this.resizeObserver?.disconnect();
 		if (this.autoRefreshTimer !== null) { this.window.clearInterval(this.autoRefreshTimer); }
 		if (this.toastTimer !== null) { this.window.clearTimeout(this.toastTimer); }

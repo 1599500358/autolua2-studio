@@ -33,13 +33,47 @@ export function formatAleState(state: AleState): string {
   }
 }
 
+export type StandaloneLaunchMode = 'showUiThenRun' | 'runDirectly' | 'showUiAndRun';
+
+export interface AutoLuaAndroidConfig {
+  appName?: string;
+  applicationId?: string;
+  versionCode?: number;
+  icon?: string;
+  splash?: string;
+  abis?: string[];
+  includeOcr?: boolean;
+  launchMode?: StandaloneLaunchMode;
+  preserveConfigPaths?: string[];
+}
+
+export interface AutoLuaFloatConfig {
+  icon?: string;
+  dockSide?: 'left' | 'right';
+  yRatio?: number;
+  autoHideMs?: number;
+  idleAlpha?: number;
+  hudEnabled?: boolean;
+  volumeKeyAction?: 'none' | 'toggleRun' | 'pauseResume' | 'toggleFloat';
+}
+
+export interface AutoLuaBuildConfig {
+  bytecode?: boolean;
+  encrypt?: boolean;
+  keystoreProfile?: string;
+}
+
 export interface AutoLuaPackageJson {
   name: string;
   version?: string;
   description?: string;
+  initEntry?: string;
   uiEntry?: string;
   preloadEntry?: string;
   mainEntry?: string;
+  android?: AutoLuaAndroidConfig;
+  float?: AutoLuaFloatConfig;
+  build?: AutoLuaBuildConfig;
   [key: string]: unknown;
 }
 
@@ -76,6 +110,11 @@ export interface SavedDeviceConfig {
   createdAt: number;
 }
 
+export interface StandalonePackageMeta {
+  packageName: string;
+  projectName?: string;
+}
+
 export interface AdbDeviceInfo {
   serial: string;
   state: 'device' | 'offline' | 'unauthorized' | 'unknown';
@@ -90,6 +129,7 @@ export interface AdbDeviceInfo {
   abiList?: string;
   ipAddress?: string;
   autoluaPackages?: string[];
+  standalonePackages?: StandalonePackageMeta[];
   hasRoot?: boolean;
 }
 
@@ -121,10 +161,33 @@ export interface LogEntry {
 
 export interface RemoteProjectEntry {
   packageName: string;
-  kind: 'full' | 'standalone';
+  kind: 'standalone';
   name: string;
   version: string;
   remotePath: string;
+}
+
+export interface UiNodeBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface UiNodeInfo {
+  index: number;
+  text: string;
+  contentDesc: string;
+  resourceId: string;
+  className: string;
+  packageName: string;
+  bounds: UiNodeBounds;
+  clickable: boolean;
+  enabled: boolean;
+  checked: boolean;
+  scrollable: boolean;
+  focusable: boolean;
+  children: UiNodeInfo[];
 }
 
 export type ProjectTemplateKind = 'blank' | 'mln-ui' | 'lazyman';

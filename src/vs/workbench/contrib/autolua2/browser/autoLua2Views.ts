@@ -166,13 +166,10 @@ export class AutoLua2ControlViewPane extends ViewPane {
 			append(runGrid, makeActionBtn('运行项目', 'play', () => this.exec('autolua2.script.runProject'), '.primary'));
 			append(runGrid, makeActionBtn('断点调试', 'debug-alt', () => this.exec('autolua2.script.debugProject'), '.primary'));
 		}
-		append(runGrid, makeActionBtn('运行当前文件', 'run', () => this.exec('autolua2.script.runFile')));
-		append(runGrid, makeActionBtn('下发项目', 'cloud-upload', () => this.exec('autolua2.script.deploy')));
-		append(runGrid, makeActionBtn('批量下发', 'broadcast', () => this.exec('autolua2.script.deployBatch')));
-		append(runGrid, makeActionBtn('批量运行', 'run-all', () => this.exec('autolua2.script.runBatch')));
-		append(runGrid, makeActionBtn('打开图色助手', 'symbol-color', () => this.exec('autolua2.colorAssistant.open'), '.full'));
-		append(runGrid, makeActionBtn('截图并取色', 'device-camera', () => this.exec('autolua2.colorAssistant.captureAndOpen')));
+		append(runGrid, makeActionBtn('图色助手', 'symbol-color', () => this.exec('autolua2.colorAssistant.open')));
+		append(runGrid, makeActionBtn('节点检视', 'list-tree', () => this.exec('autolua2.nodeInspector.open')));
 		append(runGrid, makeActionBtn('打包独立 APK', 'package', () => this.exec('autolua2.project.buildApk')));
+		append(runGrid, makeActionBtn('热推独立 App', 'cloud-upload', () => this.exec('autolua2.script.deploy')));
 		append(runGrid, makeActionBtn('查看输出日志', 'output', () => this.exec('autolua2.logs.show'), '.full'));
 	}
 }
@@ -199,7 +196,7 @@ export class AutoLua2ProjectsViewPane extends ViewPane {
 		@IEditorService private readonly editorService: IEditorService,
 	) {
 		super(options, keybindingService, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
-		this._register(this.service.onDidChange(() => {
+		this._register(this.service.onDidChangeProjects(() => {
 			this.dirCache.clear();
 			this.renderContent();
 		}));
@@ -228,11 +225,13 @@ export class AutoLua2ProjectsViewPane extends ViewPane {
 		const run = (cmd: string) => () => this.commandService.executeCommand(cmd, proj);
 		const actions: IAction[] = [
 			new Action('setActive', '设为活动项目', undefined, true, run('autolua2.project.setActive')),
-			new Action('deploy', '下发项目到设备', undefined, true, run('autolua2.script.deploy')),
+			new Action('buildApk', '打包独立 APK (Standalone)', undefined, true, run('autolua2.project.buildApk')),
+			new Action('deploy', '热推到独立 App (ADB)', undefined, true, run('autolua2.script.deploy')),
+			new Action('runBatch', '批量运行 (已连接设备)', undefined, true, run('autolua2.script.runBatch')),
+			new Action('deployBatch', '批量热推 (多台 ADB 设备)', undefined, true, run('autolua2.script.deployBatch')),
 			new Separator(),
 			new Action('validate', '校验项目结构', undefined, true, run('autolua2.project.validate')),
 			new Action('exportZip', '导出项目 ZIP 包', undefined, true, run('autolua2.project.exportZip')),
-			new Action('buildApk', '打包独立 APK (Standalone)', undefined, true, run('autolua2.project.buildApk')),
 			new Separator(),
 			new Action('editMeta', '编辑项目信息 (package.json)', undefined, true, run('autolua2.project.editMeta')),
 			new Action('bump', '递增修订版本号', undefined, true, run('autolua2.project.bumpVersion')),
@@ -312,7 +311,7 @@ export class AutoLua2ProjectsViewPane extends ViewPane {
 			if (!isActive) {
 				append(acts, makeIconBtn('check', '设为活动项目', () => void this.commandService.executeCommand('autolua2.project.setActive', proj)));
 			}
-			append(acts, makeIconBtn('cloud-upload', '下发项目', () => void this.commandService.executeCommand('autolua2.script.deploy', proj)));
+			append(acts, makeIconBtn('cloud-upload', '热推到独立 App (ADB)', () => void this.commandService.executeCommand('autolua2.script.deploy', proj)));
 			append(acts, makeIconBtn('ellipsis', '更多操作', e => this.showProjectMenu(e, proj)));
 
 			row.addEventListener('click', () => void this.toggleDir(proj.rootPath));
@@ -371,7 +370,7 @@ export class AutoLua2DevicesViewPane extends ViewPane {
 			actions.push(new Action('disconnect', '断开调试连接', undefined, true, run('autolua2.device.disconnect')));
 		} else {
 			if (dev.adbSerial) {
-				actions.push(new Action('adbFwd', '通过 ADB 转发连接（自动安装）', undefined, true, run('autolua2.device.adbForwardConnect')));
+				actions.push(new Action('adbFwd', '通过 ADB 转发连接（自动安装 Agent）', undefined, true, run('autolua2.device.adbForwardConnect')));
 			}
 			actions.push(new Action('connect', '直连 TCP 调试服务', undefined, true, run('autolua2.device.connect')));
 		}
@@ -381,14 +380,15 @@ export class AutoLua2DevicesViewPane extends ViewPane {
 			new Action('uiReload', '推送并热重载 UI 界面', undefined, true, run('autolua2.device.reloadUi')),
 			new Separator(),
 			new Action('capture', '截图并打开图色助手', undefined, true, run('autolua2.colorAssistant.captureAndOpen')),
-			new Action('deploy', '下发项目到此设备', undefined, true, run('autolua2.script.deploy')),
+			new Action('nodes', '抓取并打开节点检视器', undefined, true, run('autolua2.nodeInspector.captureAndOpen')),
+			new Action('deploy', '热推到独立 App (ADB)', undefined, true, run('autolua2.script.deploy')),
 			new Action('info', '查看设备详细信息', undefined, true, run('autolua2.device.info')),
 		);
 		if (dev.adbSerial) {
 			actions.push(
 				new Separator(),
 				new Action('logcat', '开启/停止 Logcat 日志', undefined, true, run('autolua2.device.toggleLogcat')),
-				new Action('launch', '启动 AutoLua2 应用', undefined, true, run('autolua2.device.launchApp')),
+				new Action('launch', '启动 AutoLua2 Agent / 独立应用', undefined, true, run('autolua2.device.launchApp')),
 				new Action('perms', '授予悬浮窗与通知权限', undefined, true, run('autolua2.device.grantPermissions')),
 				new Action('apk', '安装 APK 到设备', undefined, true, run('autolua2.device.installApk')),
 				new Action('remotes', '查看已部署项目 (ADB)', undefined, true, run('autolua2.device.listRemoteProjects')),
@@ -424,7 +424,7 @@ export class AutoLua2DevicesViewPane extends ViewPane {
 
 		if (devices.length === 0) {
 			const empty = append(this.bodyEl, $('.al2-empty'));
-			append(empty, $('div')).textContent = '尚未发现设备。请启动模拟器/连接 USB，或在手机 AutoLua2 中开启调试服务（默认 8176）。';
+			append(empty, $('div')).textContent = '尚未发现设备。请启动模拟器/连接 USB，或在手机 AutoLua2 Agent 中开启调试服务（默认 8176）。';
 			append(empty, makeActionBtn('添加 TCP / 无线 ADB 设备', 'add', () => void this.commandService.executeCommand('autolua2.device.add'), '.primary'));
 			append(empty, makeActionBtn('扫描局域网设备 (UDP)', 'radio-tower', () => void this.commandService.executeCommand('autolua2.device.discover')));
 			append(empty, makeActionBtn('刷新 ADB 设备', 'refresh', () => void this.commandService.executeCommand('autolua2.device.refresh')));
@@ -453,7 +453,7 @@ export class AutoLua2DevicesViewPane extends ViewPane {
 			if (dev.connected) {
 				append(acts, makeIconBtn('debug-disconnect', '断开连接', () => void this.commandService.executeCommand('autolua2.device.disconnect', dev)));
 			} else if (dev.origin === 'adb') {
-				append(acts, makeIconBtn('link', '连接设备（未安装时自动安装 AutoLua2 并连接）', () => void this.commandService.executeCommand('autolua2.device.adbForwardConnect', dev)));
+				append(acts, makeIconBtn('link', '连接设备（未安装时自动安装 AutoLua2 Agent 并连接）', () => void this.commandService.executeCommand('autolua2.device.adbForwardConnect', dev)));
 			} else {
 				append(acts, makeIconBtn('plug', '连接调试服务', () => void this.commandService.executeCommand('autolua2.device.connect', dev)));
 			}

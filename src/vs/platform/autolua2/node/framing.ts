@@ -4,8 +4,8 @@
  *--------------------------------------------------------------------------------------------*/
 export const HEADER_SIZE = 5;
 export const AUTH_MESSAGE_MAX_SIZE = 1024;
-export const MAX_KIT_FRAME_SIZE = 10 * 1024 * 1024; // DebugServerImp Netty MAX_FRAME_SIZE (10 MiB)
-export const MAX_WORKER_RX_FRAME_SIZE = 1 << 21; // C++ libhv DEFAULT_PACKAGE_MAX_LENGTH (2 MiB)
+export const MAX_KIT_FRAME_SIZE = 16 * 1024 * 1024; // DebugServerImp Netty MAX_FRAME_SIZE (16 MiB)
+export const MAX_WORKER_RX_FRAME_SIZE = 16 * 1024 * 1024; // C++ DebugService package_max_length (16 MiB)
 export const DEFAULT_MAX_INCOMING_FRAME_SIZE = 32 * 1024 * 1024; // Allow large PNG screenshots from worker
 
 export interface DecodedFrame {

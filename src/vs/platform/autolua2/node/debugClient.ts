@@ -28,6 +28,7 @@ import {
   WorkerGetResourceRequest,
   decodeAppGetResourceRequest,
   decodeAuthorizationResponse,
+  decodeDumpNodeResponse,
   decodeGetCodeRequest,
   decodeLogCommand,
   decodeNotifyState,
@@ -36,11 +37,20 @@ import {
   decodeWorkerGetResourceRequest,
   encodeAppGetResourceResponse,
   encodeAuthorizationRequest,
+  encodeDumpNodeRequest,
   encodeExecuteCode,
   encodeGetCodeResponse,
   encodeRpcResponse,
+  encodeScreenShotRequest,
   encodeWorkerGetResourceResponse,
 } from './proto.js';
+
+export class AuthError extends Error {
+  constructor(public readonly code: number, message: string) {
+    super(message);
+    this.name = 'AuthError';
+  }
+}
 
 export type DebugResourceInterceptor = (
   req: WorkerGetResourceRequest,
@@ -85,12 +95,20 @@ export class AutoLuaDebugClient extends EventEmitter {
   private authenticated = false;
   private closedManually = false;
   private workerState: AleState = AleState.Idle;
+  private _protocolVersion = 1;
+  private _engineVersion = '';
   private resourceInterceptor: DebugResourceInterceptor | undefined;
   private pendingScreenshots: Array<{
-    resolve: (png: Buffer) => void;
+    resolve: (res: { data: Buffer; format: number; width?: number; height?: number }) => void;
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
   }> = [];
+  private nextDumpNodeId = 1;
+  private pendingDumpNodes = new Map<number, {
+    resolve: (json: string) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
 
   constructor(private readonly resolver: ProjectFileResolver) {
     super();
@@ -102,6 +120,14 @@ export class AutoLuaDebugClient extends EventEmitter {
 
   public get currentWorkerState(): AleState {
     return this.workerState;
+  }
+
+  public get protocolVersion(): number {
+    return this._protocolVersion;
+  }
+
+  public get engineVersion(): string {
+    return this._engineVersion;
   }
 
   public setResourceInterceptor(interceptor: DebugResourceInterceptor | undefined): void {
@@ -137,7 +163,7 @@ export class AutoLuaDebugClient extends EventEmitter {
         if (!settled) {
           settled = true;
           socket.destroy();
-          reject(new Error(`连接调试服务超时 (${host}:${port})，请确认手机端 AutoLua2 已开启调试服务。`));
+          reject(new Error(`连接调试服务超时 (${host}:${port})，请确认手机端 AutoLua2 Agent 已开启调试服务。`));
         }
       }, timeoutMs);
 
@@ -163,6 +189,8 @@ export class AutoLuaDebugClient extends EventEmitter {
                 const resp = decodeAuthorizationResponse(frame.payload);
                 if (resp.code === 0) {
                   this.authenticated = true;
+                  this._protocolVersion = resp.protocolVersion ?? 1;
+                  this._engineVersion = resp.engineVersion ?? '';
                   if (!settled) {
                     settled = true;
                     clearTimeout(timer);
@@ -170,7 +198,7 @@ export class AutoLuaDebugClient extends EventEmitter {
                     resolve();
                   }
                 } else {
-                  failConnect(new Error(`调试认证失败 (code=${resp.code}): ${resp.message || 'token 不匹配'}`));
+                  failConnect(new AuthError(resp.code, `调试认证失败 (code=${resp.code}): ${resp.message || 'token 不匹配'}`));
                 }
               } else {
                 failConnect(new Error(`认证阶段收到未知消息类型: ${frame.type}`));
@@ -247,20 +275,32 @@ export class AutoLuaDebugClient extends EventEmitter {
     }
     const frame = encodeFrame(type, payload);
     if (frame.length > MAX_KIT_FRAME_SIZE) {
-      throw new Error(`发送帧过大 (${frame.length} B)，超过 DebugServerImp 上限 10 MiB。`);
+      throw new Error(`发送帧过大 (${frame.length} B)，超过 DebugServerImp 上限 ${(MAX_KIT_FRAME_SIZE / 1024 / 1024).toFixed(0)} MiB。`);
     }
     if (warnOnWorkerLimit && frame.length > MAX_WORKER_RX_FRAME_SIZE) {
       this.emit(
         'warning',
-        `发送给 C++ 引擎的帧体积为 ${(frame.length / 1024 / 1024).toFixed(2)} MiB，超过 DebugService 默认接收上限 2 MiB，可能导致引擎断开连接。`
+        `发送给 C++ 引擎的帧体积为 ${(frame.length / 1024 / 1024).toFixed(2)} MiB，超过 DebugService 接收上限 ${(MAX_WORKER_RX_FRAME_SIZE / 1024 / 1024).toFixed(0)} MiB，可能导致引擎断开连接。`
       );
     }
     this.socket.write(frame);
   }
 
-  public executeCode(code: string | Buffer, codeType: number = CodeType.kText): void {
+  public executeCode(
+    code: string | Buffer,
+    codeType: number = CodeType.kText,
+    options?: { transient?: boolean; debugBootstrap?: string | Buffer }
+  ): void {
     const codeBuf = Buffer.isBuffer(code) ? code : Buffer.from(code, 'utf8');
-    const payload = encodeExecuteCode({ codeType, code: codeBuf });
+    const bootstrapBuf = options?.debugBootstrap
+      ? (Buffer.isBuffer(options.debugBootstrap) ? options.debugBootstrap : Buffer.from(options.debugBootstrap, 'utf8'))
+      : undefined;
+    const payload = encodeExecuteCode({
+      codeType,
+      code: codeBuf,
+      transient: options?.transient,
+      debugBootstrap: bootstrapBuf,
+    });
     this.sendRaw(InteractionType.kExecuteCode, payload);
   }
 
@@ -276,11 +316,25 @@ export class AutoLuaDebugClient extends EventEmitter {
     this.sendRaw(InteractionType.kResume);
   }
 
-  public captureScreenshot(timeoutMs = 10000): Promise<Buffer> {
+  public captureScreenshot(
+    timeoutMs = 10000,
+    options?: { format?: 'png' | 'jpeg'; quality?: number; maxWidth?: number }
+  ): Promise<Buffer> {
+    return this.captureScreenshotEx(timeoutMs, options).then(r => r.data);
+  }
+
+  public captureScreenshotEx(
+    timeoutMs = 10000,
+    options?: { format?: 'png' | 'jpeg'; quality?: number; maxWidth?: number }
+  ): Promise<{ data: Buffer; format: number; width?: number; height?: number }> {
     if (!this.isConnected) {
       return Promise.reject(new Error('未连接到调试服务，无法通过调试协议截图。'));
     }
-    return new Promise<Buffer>((resolve, reject) => {
+    const fmt = options?.format === 'jpeg' ? 1 : 0;
+    const payload = (fmt !== 0 || options?.quality || options?.maxWidth)
+      ? encodeScreenShotRequest({ format: fmt, quality: options?.quality, maxWidth: options?.maxWidth })
+      : undefined;
+    return new Promise((resolve, reject) => {
       const entry = {
         resolve,
         reject,
@@ -292,11 +346,32 @@ export class AutoLuaDebugClient extends EventEmitter {
       };
       this.pendingScreenshots.push(entry);
       try {
-        this.sendRaw(InteractionType.kScreenShotRequest);
+        this.sendRaw(InteractionType.kScreenShotRequest, payload);
       } catch (err) {
         clearTimeout(entry.timer);
         const idx = this.pendingScreenshots.indexOf(entry);
         if (idx >= 0) this.pendingScreenshots.splice(idx, 1);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  public dumpNodes(timeoutMs = 8000, visibleOnly = false): Promise<string> {
+    if (!this.isConnected) {
+      return Promise.reject(new Error('未连接到调试服务，无法通过协议 v2 抓取节点树。'));
+    }
+    const id = this.nextDumpNodeId++;
+    return new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingDumpNodes.delete(id);
+        reject(new Error(`协议 v2 抓取节点树超时 (${timeoutMs}ms)`));
+      }, timeoutMs);
+      this.pendingDumpNodes.set(id, { resolve, reject, timer });
+      try {
+        this.sendRaw(InteractionType.kDumpNodeRequest, encodeDumpNodeRequest({ id, visibleOnly }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingDumpNodes.delete(id);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -313,6 +388,11 @@ export class AutoLuaDebugClient extends EventEmitter {
       clearTimeout(item.timer);
       item.reject(err);
     }
+    for (const item of this.pendingDumpNodes.values()) {
+      clearTimeout(item.timer);
+      item.reject(err);
+    }
+    this.pendingDumpNodes.clear();
   }
 
   private handleFrame(type: number, payload: Buffer): void {
@@ -333,7 +413,7 @@ export class AutoLuaDebugClient extends EventEmitter {
           line: log.line,
           level: log.level,
           timestamp: Date.now(),
-          isError: log.level >= 3 || log.message.includes('stack traceback:'),
+          isError: log.level >= 3 || (this.protocolVersion < 2 && log.message.includes('stack traceback:')),
         });
         break;
       }
@@ -360,7 +440,26 @@ export class AutoLuaDebugClient extends EventEmitter {
           if (resp.data.length === 0) {
             pending.reject(new Error('设备返回空截图数据。'));
           } else {
-            pending.resolve(resp.data);
+            pending.resolve({
+              data: resp.data,
+              format: resp.format ?? 0,
+              width: resp.width,
+              height: resp.height,
+            });
+          }
+        }
+        break;
+      }
+      case InteractionType.kDumpNodeResponse: {
+        const resp = decodeDumpNodeResponse(payload);
+        const pending = this.pendingDumpNodes.get(resp.id);
+        if (pending) {
+          this.pendingDumpNodes.delete(resp.id);
+          clearTimeout(pending.timer);
+          if (resp.error) {
+            pending.reject(new Error(resp.error));
+          } else {
+            pending.resolve(resp.json);
           }
         }
         break;

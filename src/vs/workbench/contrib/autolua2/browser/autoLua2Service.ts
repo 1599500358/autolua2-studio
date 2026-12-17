@@ -33,7 +33,10 @@ import { IEditorService } from '../../../services/editor/common/editorService.js
 import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
 import { IOutputService } from '../../../services/output/common/output.js';
 import { CodeFormat, FindOrder, SavedFeatureEntry } from '../common/visionTypes.js';
+import { BuildEditorInput, IBuildEditorOpenRequest } from './buildEditorInput.js';
 import { ColorAssistantEditorInput, IColorAssistantOpenRequest } from './colorAssistantEditorInput.js';
+import { INodeInspectorOpenRequest, NodeInspectorEditorInput } from './nodeInspectorEditorInput.js';
+import { IUiDesignerOpenRequest, UiDesignerEditorInput } from './uiDesignerEditorInput.js';
 
 export const AUTOLUA2_WORKER_RUNNING = new RawContextKey<boolean>('autolua2.workerRunning', false);
 export const AUTOLUA2_WORKER_PAUSED = new RawContextKey<boolean>('autolua2.workerPaused', false);
@@ -75,11 +78,65 @@ export function baseNameFsPath(filePath: string): string {
 	return idx >= 0 ? normalized.slice(idx + 1) : normalized;
 }
 
+export async function waitForWorkerIdle(service: IAutoLua2WorkbenchService, deviceId: string, timeoutMs = 3000): Promise<void> {
+	const cur = service.getDeviceById(deviceId);
+	if (!cur || !isWorkerBusyState(cur.workerState)) {
+		return;
+	}
+	await new Promise<void>(resolve => {
+		let done = false;
+		const finish = () => {
+			if (done) { return; }
+			done = true;
+			clearTimeout(timer);
+			sub.dispose();
+			resolve();
+		};
+		const timer = setTimeout(finish, timeoutMs);
+		const sub = service.onDidWorkerStateChange(ev => {
+			if (ev.deviceId === deviceId && !isWorkerBusyState(ev.state)) {
+				finish();
+			}
+		});
+	});
+}
+
 export interface IColorAssistantDefaults {
 	readonly sim: number;
 	readonly cast: string;
 	readonly order: FindOrder;
 	readonly customTemplate: string;
+}
+
+export interface IRemoteOcrBox {
+	readonly label: string;
+	readonly x: number;
+	readonly y: number;
+	readonly w: number;
+	readonly h: number;
+}
+
+export interface IRemoteMatchTestRequest {
+	readonly x1: number;
+	readonly y1: number;
+	readonly x2: number;
+	readonly y2: number;
+	readonly feature: string;
+	readonly absFeature: string;
+	readonly firstColor?: string;
+	readonly sim: number;
+	readonly order: number;
+	readonly mode: CodeFormat;
+	readonly templatePath?: string;
+	readonly ocrPadPx?: number;
+	readonly ocrPadRgb?: readonly [number, number, number];
+}
+
+export interface IRemoteMatchTestResult {
+	readonly ok: boolean;
+	readonly text: string;
+	readonly ocrBoxes?: IRemoteOcrBox[];
+	readonly findImageHit?: { readonly x: number; readonly y: number; readonly idx?: number };
 }
 
 export const IAutoLua2WorkbenchService = createDecorator<IAutoLua2WorkbenchService>('autoLua2WorkbenchService');
@@ -89,9 +146,13 @@ export interface IAutoLua2WorkbenchService {
 	readonly backend: IAutoLua2BackendService;
 
 	readonly onDidChange: Event<void>;
+	readonly onDidChangeProjects: Event<void>;
 	readonly onDidScriptLog: Event<IAutoLua2ScriptLogEvent>;
 	readonly onDidWorkerStateChange: Event<IAutoLua2WorkerStateEvent>;
 	readonly onDidColorAssistantRequest: Event<IColorAssistantOpenRequest>;
+	readonly onDidBuildEditorRequest: Event<IBuildEditorOpenRequest>;
+	readonly onDidNodeInspectorRequest: Event<INodeInspectorOpenRequest>;
+	readonly onDidUiDesignerRequest: Event<IUiDesignerOpenRequest>;
 
 	getSettings(): IAutoLua2Settings;
 	getColorAssistantDefaults(): IColorAssistantDefaults;
@@ -134,18 +195,10 @@ export interface IAutoLua2WorkbenchService {
 	getLastLuaEditor(): ICodeEditor | undefined;
 	insertCodeIntoLastEditor(code: string): Promise<{ ok: boolean; message: string }>;
 	openColorAssistant(request?: IColorAssistantOpenRequest): Promise<void>;
-	runRemoteMatchTest(deviceId: string, req: {
-		x1: number;
-		y1: number;
-		x2: number;
-		y2: number;
-		feature: string;
-		absFeature: string;
-		firstColor?: string;
-		sim: number;
-		order: number;
-		mode: CodeFormat;
-	}): Promise<{ ok: boolean; text: string }>;
+	openBuildEditor(projectRoot?: string): Promise<void>;
+	openNodeInspector(deviceId?: string, captureNow?: boolean): Promise<void>;
+	openUiDesigner(projectRoot?: string): Promise<void>;
+	runRemoteMatchTest(deviceId: string, req: IRemoteMatchTestRequest): Promise<IRemoteMatchTestResult>;
 }
 
 export class AutoLua2WorkbenchService extends Disposable implements IAutoLua2WorkbenchService {
@@ -155,6 +208,9 @@ export class AutoLua2WorkbenchService extends Disposable implements IAutoLua2Wor
 	private readonly _onDidChange = this._register(new Emitter<void>());
 	readonly onDidChange = this._onDidChange.event;
 
+	private readonly _onDidChangeProjects = this._register(new Emitter<void>());
+	readonly onDidChangeProjects = this._onDidChangeProjects.event;
+
 	private readonly _onDidScriptLog = this._register(new Emitter<IAutoLua2ScriptLogEvent>());
 	readonly onDidScriptLog = this._onDidScriptLog.event;
 
@@ -163,6 +219,15 @@ export class AutoLua2WorkbenchService extends Disposable implements IAutoLua2Wor
 
 	private readonly _onDidColorAssistantRequest = this._register(new Emitter<IColorAssistantOpenRequest>());
 	readonly onDidColorAssistantRequest = this._onDidColorAssistantRequest.event;
+
+	private readonly _onDidBuildEditorRequest = this._register(new Emitter<IBuildEditorOpenRequest>());
+	readonly onDidBuildEditorRequest = this._onDidBuildEditorRequest.event;
+
+	private readonly _onDidNodeInspectorRequest = this._register(new Emitter<INodeInspectorOpenRequest>());
+	readonly onDidNodeInspectorRequest = this._onDidNodeInspectorRequest.event;
+
+	private readonly _onDidUiDesignerRequest = this._register(new Emitter<IUiDesignerOpenRequest>());
+	readonly onDidUiDesignerRequest = this._onDidUiDesignerRequest.event;
 
 	private readonly mainLogger: ILogger;
 	private readonly logcatLogger: ILogger;
@@ -176,6 +241,9 @@ export class AutoLua2WorkbenchService extends Disposable implements IAutoLua2Wor
 	private activeDeviceId: string | undefined;
 	private lastLuaEditor: ICodeEditor | undefined;
 	private colorInput: ColorAssistantEditorInput | undefined;
+	private buildInput: BuildEditorInput | undefined;
+	private nodeInspectorInput: NodeInspectorEditorInput | undefined;
+	private uiDesignerInput: UiDesignerEditorInput | undefined;
 	private initialized = false;
 
 	constructor(
@@ -313,12 +381,17 @@ export class AutoLua2WorkbenchService extends Disposable implements IAutoLua2Wor
 	}
 
 	getSettings(): IAutoLua2Settings {
+		const agentApkPath = (this.configurationService.getValue<string>('autolua2.agentApkPath') ?? '').trim();
+		const fullApkPath = (this.configurationService.getValue<string>('autolua2.fullApkPath') ?? '').trim();
 		return {
 			defaultPort: this.configurationService.getValue<number>('autolua2.defaultPort') ?? 8176,
 			defaultToken: this.configurationService.getValue<string>('autolua2.defaultToken') ?? 'AutoLuaByLiZhi',
 			adbPath: this.configurationService.getValue<string>('autolua2.adbPath') ?? '',
 			engineRepoPath: this.configurationService.getValue<string>('autolua2.engineRepoPath') ?? '',
-			fullApkPath: this.configurationService.getValue<string>('autolua2.fullApkPath') ?? '',
+			agentApkPath: agentApkPath || fullApkPath,
+			fullApkPath,
+			autoGrantPermissionsOnConnect: this.configurationService.getValue<boolean>('autolua2.autoGrantPermissionsOnConnect') ?? false,
+			autoUpgradeAgent: this.configurationService.getValue<boolean>('autolua2.autoUpgradeAgent') ?? true,
 			screenshotMethod: this.configurationService.getValue<'auto' | 'debug' | 'adb'>('autolua2.screenshotMethod') ?? 'auto',
 			excludePatterns: this.configurationService.getValue<string[]>('autolua2.excludePatterns') ?? [...DEFAULT_EXCLUDE_PATTERNS],
 		};
@@ -394,6 +467,7 @@ export class AutoLua2WorkbenchService extends Disposable implements IAutoLua2Wor
 			this.storageService.remove(ACTIVE_PROJECT_KEY, StorageScope.APPLICATION);
 		}
 		await this.backend.setActiveProjectRoot(this.getActiveProject()?.rootPath);
+		this._onDidChangeProjects.fire();
 		this._onDidChange.fire();
 	}
 
@@ -407,6 +481,7 @@ export class AutoLua2WorkbenchService extends Disposable implements IAutoLua2Wor
 			this.activeProjectId = this.projects[0]?.id;
 		}
 		await this.backend.setActiveProjectRoot(this.getActiveProject()?.rootPath);
+		this._onDidChangeProjects.fire();
 		this._onDidChange.fire();
 		return this.projects;
 	}
@@ -629,18 +704,46 @@ export class AutoLua2WorkbenchService extends Disposable implements IAutoLua2Wor
 		}
 	}
 
-	async runRemoteMatchTest(deviceId: string, req: {
-		x1: number;
-		y1: number;
-		x2: number;
-		y2: number;
-		feature: string;
-		absFeature: string;
-		firstColor?: string;
-		sim: number;
-		order: number;
-		mode: CodeFormat;
-	}): Promise<{ ok: boolean; text: string }> {
+	async openBuildEditor(projectRoot?: string): Promise<void> {
+		if (!this.buildInput || this.buildInput.isDisposed()) {
+			this.buildInput = new BuildEditorInput();
+			this._register(this.buildInput.onWillDispose(() => {
+				this.buildInput = undefined;
+			}));
+		}
+		const request: IBuildEditorOpenRequest = { projectRoot };
+		this.buildInput.pendingRequest = request;
+		await this.editorService.openEditor(this.buildInput, { pinned: true });
+		this._onDidBuildEditorRequest.fire(request);
+	}
+
+	async openNodeInspector(deviceId?: string, captureNow?: boolean): Promise<void> {
+		if (!this.nodeInspectorInput || this.nodeInspectorInput.isDisposed()) {
+			this.nodeInspectorInput = new NodeInspectorEditorInput();
+			this._register(this.nodeInspectorInput.onWillDispose(() => {
+				this.nodeInspectorInput = undefined;
+			}));
+		}
+		const request: INodeInspectorOpenRequest = { deviceId, captureNow };
+		this.nodeInspectorInput.pendingRequest = request;
+		await this.editorService.openEditor(this.nodeInspectorInput, { pinned: true });
+		this._onDidNodeInspectorRequest.fire(request);
+	}
+
+	async openUiDesigner(projectRoot?: string): Promise<void> {
+		if (!this.uiDesignerInput || this.uiDesignerInput.isDisposed()) {
+			this.uiDesignerInput = new UiDesignerEditorInput();
+			this._register(this.uiDesignerInput.onWillDispose(() => {
+				this.uiDesignerInput = undefined;
+			}));
+		}
+		const request: IUiDesignerOpenRequest = { projectRoot };
+		this.uiDesignerInput.pendingRequest = request;
+		await this.editorService.openEditor(this.uiDesignerInput, { pinned: true });
+		this._onDidUiDesignerRequest.fire(request);
+	}
+
+	async runRemoteMatchTest(deviceId: string, req: IRemoteMatchTestRequest): Promise<IRemoteMatchTestResult> {
 		const dev = this.getDeviceById(deviceId);
 		if (!dev || !dev.connected) {
 			return { ok: false, text: '真机测试需要先连接到设备的 TCP 调试服务。' };
@@ -651,7 +754,39 @@ export class AutoLua2WorkbenchService extends Disposable implements IAutoLua2Wor
 		}
 		const tag = `__AL2_VT_${Date.now()}__`;
 		let lua: string;
-		if (req.mode === 'autolua2-isFeature') {
+		let timeoutMs = 6000;
+		if (req.mode === 'autolua2-ocr') {
+			timeoutMs = 12000;
+			const isFull = req.x1 === 0 && req.y1 === 0 && req.x2 === 0 && req.y2 === 0;
+			const sx1 = isFull ? -1 : req.x1;
+			const sy1 = isFull ? -1 : req.y1;
+			const sx2 = isFull ? -1 : req.x2 + 1;
+			const sy2 = isFull ? -1 : req.y2 + 1;
+			const padPx = Math.max(0, Math.round(req.ocrPadPx ?? 0));
+			const [pr, pg, pb] = req.ocrPadRgb ?? [255, 255, 255];
+			lua = [
+				`if not Ocr or not Ocr:isReady() then print("${tag}:ERROR:OCR 未就绪（请确认当前为 Agent 版或已开启 includeOcr）") return end`,
+				`if isChangeDirection() then resetScreen(0, 0) end`,
+				`updateScreen()`,
+				`local _p = Ocr:getCacheDir() .. "/_al2_ocr_test.png"`,
+				`local _ok, _err = saveScreen(${sx1}, ${sy1}, ${sx2}, ${sy2}, _p, "png")`,
+				`if not _ok then _p = "/data/local/tmp/_al2_ocr_test.png"; _ok, _err = saveScreen(${sx1}, ${sy1}, ${sx2}, ${sy2}, _p, "png") end`,
+				`if not _ok then print("${tag}:ERROR:saveScreen 失败: " .. tostring(_err)) return end`,
+				`local _raw`,
+				`local _f = io.open(_p, "rb")`,
+				`if _f then local _b = _f:read("*a"); _f:close(); if _b and #_b > 0 then local _okb, _rb = pcall(function() return Ocr:recognizeBytes(_b, ${padPx}, ${pr}, ${pg}, ${pb}) end); if _okb and _rb then _raw = _rb end end end`,
+				`if not _raw then pcall(os.execute, "chmod 644 '" .. _p .. "'"); _raw = Ocr:recognizeFile(_p, ${padPx}, ${pr}, ${pg}, ${pb}) end`,
+				`pcall(os.remove, _p)`,
+				`print("${tag}:OCR:" .. tostring(_raw or "[]"))`,
+			].join('\n');
+		} else if (req.mode === 'autolua2-findImage') {
+			const tpl = (req.templatePath ?? '').trim();
+			if (!tpl) {
+				return { ok: false, text: '请先裁图保存或填写项目 res/ 内的模板图片文件名。' };
+			}
+			timeoutMs = 10000;
+			lua = `if isChangeDirection() then resetScreen(0, 0) end\nupdateScreen()\nlocal x, y, idx = findImage(${req.x1}, ${req.y1}, ${req.x2}, ${req.y2}, ${JSON.stringify(tpl)}, ${req.sim}, ${req.order})\nprint("${tag}:IMG:" .. tostring(x) .. "," .. tostring(y) .. "," .. tostring(idx or 0))`;
+		} else if (req.mode === 'autolua2-isFeature') {
 			lua = `if isChangeDirection() then resetScreen(0, 0) end\nupdateScreen()\nlocal ok = isFeature(${JSON.stringify(req.absFeature)}, ${req.sim})\nprint("${tag}:" .. (ok and "MATCHED" or "NOT_FOUND"))`;
 		} else if (req.mode === 'autolua2-isColor' && req.firstColor) {
 			lua = `if isChangeDirection() then resetScreen(0, 0) end\nupdateScreen()\nlocal ok = isColor(${req.x1}, ${req.y1}, ${JSON.stringify(req.firstColor)}, ${req.sim})\nprint("${tag}:" .. (ok and "MATCHED" or "NOT_FOUND"))`;
@@ -664,8 +799,8 @@ export class AutoLua2WorkbenchService extends Disposable implements IAutoLua2Wor
 		const resultText = await new Promise<string>(resolve => {
 			const timer = setTimeout(() => {
 				sub.dispose();
-				resolve('等待真机测试结果超时 (6s)');
-			}, 6000);
+				resolve(`等待真机测试结果超时 (${Math.round(timeoutMs / 1000)}s)`);
+			}, timeoutMs);
 			const sub = this.onDidScriptLog(ev => {
 				if (ev.deviceId !== deviceId) {
 					return;
@@ -681,12 +816,51 @@ export class AutoLua2WorkbenchService extends Disposable implements IAutoLua2Wor
 					resolve(`ERROR: ${ev.entry.message}`);
 				}
 			});
-			void this.backend.runCode(deviceId, lua).catch(err => {
+			void this.backend.runCode(deviceId, lua, { transient: true }).catch(err => {
 				clearTimeout(timer);
 				sub.dispose();
 				resolve(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
 			});
 		});
+
+		if (resultText.startsWith('OCR:')) {
+			const jsonStr = resultText.slice(4);
+			try {
+				const arr = JSON.parse(jsonStr);
+				const boxes: IRemoteOcrBox[] = Array.isArray(arr)
+					? arr
+						.filter((b): b is Record<string, unknown> => Boolean(b && typeof b === 'object'))
+						.map(b => ({
+							label: String(b.label ?? ''),
+							x: Number(b.x ?? 0),
+							y: Number(b.y ?? 0),
+							w: Number(b.w ?? 0),
+							h: Number(b.h ?? 0),
+						}))
+					: [];
+				const joined = boxes.map(b => b.label).filter(Boolean).join(' | ');
+				return {
+					ok: true,
+					text: `[${dev.name}] OCR 识别 ${boxes.length} 段${joined ? `: ${joined}` : '（无文字）'}`,
+					ocrBoxes: boxes,
+				};
+			} catch (err) {
+				return { ok: false, text: `[${dev.name}] OCR JSON 解析失败: ${err instanceof Error ? err.message : String(err)}` };
+			}
+		}
+
+		if (resultText.startsWith('IMG:')) {
+			const parts = resultText.slice(4).split(',').map(s => Number.parseInt(s.trim(), 10));
+			const [hx, hy, idx] = parts;
+			if (Number.isFinite(hx) && Number.isFinite(hy) && hx >= 0 && hy >= 0) {
+				return {
+					ok: true,
+					text: `[${dev.name}] 找图命中 (${hx}, ${hy})${Number.isFinite(idx) && idx > 0 ? ` · #${idx}` : ''}`,
+					findImageHit: { x: hx, y: hy, idx: Number.isFinite(idx) ? idx : undefined },
+				};
+			}
+			return { ok: false, text: `[${dev.name}] 找图未命中 (-1, -1)` };
+		}
 
 		const ok = !resultText.startsWith('ERROR:') && !resultText.startsWith('等待');
 		return { ok, text: `[${dev.name}] ${resultText}` };
@@ -694,6 +868,9 @@ export class AutoLua2WorkbenchService extends Disposable implements IAutoLua2Wor
 
 	override dispose(): void {
 		this.colorInput?.dispose();
+		this.buildInput?.dispose();
+		this.nodeInspectorInput?.dispose();
+		this.uiDesignerInput?.dispose();
 		super.dispose();
 	}
 }

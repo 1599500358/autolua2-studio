@@ -23,6 +23,7 @@ import {
 	ViewContainerLocation,
 	Extensions as ViewExtensions,
 } from '../../../common/views.js';
+import { IExtensionService } from '../../../services/extensions/common/extensions.js';
 import { IStatusbarEntryAccessor, IStatusbarService, StatusbarAlignment } from '../../../services/statusbar/browser/statusbar.js';
 import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
 import { IDebugService } from '../../debug/common/debug.js';
@@ -40,8 +41,14 @@ import {
 	AutoLua2ViewPaneContainer,
 	autoLua2ViewIcon,
 } from './autoLua2Views.js';
+import { BuildEditorInput } from './buildEditorInput.js';
+import { BuildEditorPane } from './buildEditorPane.js';
 import { ColorAssistantEditorInput } from './colorAssistantEditorInput.js';
 import { ColorAssistantEditorPane } from './colorAssistantEditorPane.js';
+import { NodeInspectorEditorInput } from './nodeInspectorEditorInput.js';
+import { NodeInspectorEditorPane } from './nodeInspectorEditorPane.js';
+import { UiDesignerEditorInput } from './uiDesignerEditorInput.js';
+import { UiDesignerEditorPane } from './uiDesignerEditorPane.js';
 
 // 1. Register configuration schema & AutoLua2 Studio defaults
 const configRegistry = Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration);
@@ -71,10 +78,26 @@ configRegistry.registerConfiguration({
 			default: '',
 			description: localize('autolua2.engineRepoPath', "autolua2 安卓源码仓库路径（用于一键打包独立 APK，留空自动检测）"),
 		},
+		'autolua2.agentApkPath': {
+			type: 'string',
+			default: '',
+			description: localize('autolua2.agentApkPath', "AutoLua2 Agent 联调版 APK 路径（连接未安装设备时自动安装；留空则自动从 engineRepoPath/app/build/outputs/apk/agent/ 查找）"),
+		},
 		'autolua2.fullApkPath': {
 			type: 'string',
 			default: '',
-			description: localize('autolua2.fullApkPath', "AutoLua2 完整版 APK 路径（连接未安装设备时自动安装；留空则自动从 engineRepoPath/app/build/outputs/apk/full/ 查找）"),
+			deprecationMessage: localize('autolua2.fullApkPath.deprecated', "已更名为 autolua2.agentApkPath，请迁移配置。"),
+			description: localize('autolua2.fullApkPath', "兼容旧配置：等价于 autolua2.agentApkPath"),
+		},
+		'autolua2.autoGrantPermissionsOnConnect': {
+			type: 'boolean',
+			default: false,
+			description: localize('autolua2.autoGrantPermissionsOnConnect', "通过 ADB 连接设备时，若检测到 AutoLua2 Agent 缺少悬浮窗权限，自动通过 appops/pm 授予"),
+		},
+		'autolua2.autoUpgradeAgent': {
+			type: 'boolean',
+			default: true,
+			description: localize('autolua2.autoUpgradeAgent', "通过 ADB 连接设备时，若设备已安装的 AutoLua2 Agent 版本低于随 Studio 预置的版本，自动升级覆盖"),
 		},
 		'autolua2.autoReloadUiOnSave': {
 			type: 'boolean',
@@ -186,14 +209,39 @@ viewsRegistry.registerViews([
 	},
 ], autoLua2Container);
 
-// 4. Register native Color Assistant EditorPane
-Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
+// 4. Register native EditorPanes (Color Assistant, Build APK, Node Inspector)
+const editorPaneRegistry = Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane);
+editorPaneRegistry.registerEditorPane(
 	EditorPaneDescriptor.create(
 		ColorAssistantEditorPane,
 		ColorAssistantEditorPane.ID,
 		localize('autolua2.colorAssistant.paneName', "AutoLua2 图色助手")
 	),
 	[new SyncDescriptor(ColorAssistantEditorInput)]
+);
+editorPaneRegistry.registerEditorPane(
+	EditorPaneDescriptor.create(
+		BuildEditorPane,
+		BuildEditorPane.ID,
+		localize('autolua2.buildEditor.paneName', "AutoLua2 打包独立 APK")
+	),
+	[new SyncDescriptor(BuildEditorInput)]
+);
+editorPaneRegistry.registerEditorPane(
+	EditorPaneDescriptor.create(
+		NodeInspectorEditorPane,
+		NodeInspectorEditorPane.ID,
+		localize('autolua2.nodeInspector.paneName', "AutoLua2 节点检视器")
+	),
+	[new SyncDescriptor(NodeInspectorEditorInput)]
+);
+editorPaneRegistry.registerEditorPane(
+	EditorPaneDescriptor.create(
+		UiDesignerEditorPane,
+		UiDesignerEditorPane.ID,
+		localize('autolua2.uiDesigner.paneName', "AutoLua2 声明式 UI 预览")
+	),
+	[new SyncDescriptor(UiDesignerEditorInput)]
 );
 
 // 5. Register all native commands & titlebar/editor menus
@@ -208,10 +256,16 @@ class AutoLua2WorkbenchContribution extends Disposable implements IWorkbenchCont
 	private readonly sbDevice = this._register(new MutableDisposable<IStatusbarEntryAccessor>());
 	private readonly sbRun = this._register(new MutableDisposable<IStatusbarEntryAccessor>());
 	private readonly sbColor = this._register(new MutableDisposable<IStatusbarEntryAccessor>());
+	private readonly sbNodes = this._register(new MutableDisposable<IStatusbarEntryAccessor>());
+	private readonly sbUi = this._register(new MutableDisposable<IStatusbarEntryAccessor>());
+	private readonly sbBuild = this._register(new MutableDisposable<IStatusbarEntryAccessor>());
+	private readonly sbLuaLs = this._register(new MutableDisposable<IStatusbarEntryAccessor>());
+	private luaLsInstalled = true;
 
 	constructor(
 		@IAutoLua2WorkbenchService private readonly service: IAutoLua2WorkbenchService,
 		@IStatusbarService private readonly statusbarService: IStatusbarService,
+		@IExtensionService private readonly extensionService: IExtensionService,
 		@ITextFileService textFileService: ITextFileService,
 		@IDebugService debugService: IDebugService,
 	) {
@@ -228,7 +282,33 @@ class AutoLua2WorkbenchContribution extends Disposable implements IWorkbenchCont
 			command: 'autolua2.colorAssistant.open',
 		}, 'autolua2.status.color', StatusbarAlignment.LEFT, 99);
 
+		this.sbNodes.value = this.statusbarService.addEntry({
+			name: 'AutoLua2 节点检视',
+			text: '$(list-tree) 节点检视',
+			tooltip: '打开 AutoLua2 节点检视器 (UiAutomator)',
+			ariaLabel: '打开 AutoLua2 节点检视器',
+			command: 'autolua2.nodeInspector.open',
+		}, 'autolua2.status.nodes', StatusbarAlignment.LEFT, 98);
+
+		this.sbUi.value = this.statusbarService.addEntry({
+			name: 'AutoLua2 声明式 UI 预览',
+			text: '$(layout) UI预览',
+			tooltip: '打开 AutoLua2 声明式 UI (ui.json) 编辑与预览',
+			ariaLabel: '打开声明式 UI 预览',
+			command: 'autolua2.uiDesigner.open',
+		}, 'autolua2.status.ui', StatusbarAlignment.LEFT, 97.5);
+
+		this.sbBuild.value = this.statusbarService.addEntry({
+			name: 'AutoLua2 打包 APK',
+			text: '$(package) 打包',
+			tooltip: '打开独立 APK 打包面板',
+			ariaLabel: '打开独立 APK 打包面板',
+			command: 'autolua2.project.buildApk',
+		}, 'autolua2.status.build', StatusbarAlignment.LEFT, 97);
+
 		this._register(this.service.onDidChange(() => this.updateStatusBar()));
+		this._register(this.extensionService.onDidChangeExtensions(() => void this.refreshLuaLsStatus()));
+		void this.extensionService.whenInstalledExtensionsRegistered().then(() => this.refreshLuaLsStatus());
 		this.updateStatusBar();
 
 		this._register(textFileService.files.onDidSave(async e => {
@@ -257,6 +337,16 @@ class AutoLua2WorkbenchContribution extends Disposable implements IWorkbenchCont
 				}
 			}
 		}));
+	}
+
+	private async refreshLuaLsStatus(): Promise<void> {
+		try {
+			const ext = await this.extensionService.getExtension('sumneko.lua');
+			this.luaLsInstalled = Boolean(ext);
+		} catch {
+			this.luaLsInstalled = true;
+		}
+		this.updateStatusBar();
 	}
 
 	private updateStatusBar(): void {
@@ -303,6 +393,21 @@ class AutoLua2WorkbenchContribution extends Disposable implements IWorkbenchCont
 			};
 		if (this.sbRun.value) { this.sbRun.value.update(runEntry); }
 		else { this.sbRun.value = this.statusbarService.addEntry(runEntry, 'autolua2.status.run', StatusbarAlignment.LEFT, 100); }
+
+		if (proj && !this.luaLsInstalled) {
+			const luaEntry = {
+				name: '安装 LuaLS 语言服务',
+				text: '$(warning) 安装 LuaLS',
+				tooltip: '未检测到 sumneko.lua 扩展，点击搜索安装以启用 AutoLua2 API 补全与跳转',
+				ariaLabel: '安装 LuaLS',
+				command: 'autolua2.extensions.installLuaLS',
+				kind: 'warning' as const,
+			};
+			if (this.sbLuaLs.value) { this.sbLuaLs.value.update(luaEntry); }
+			else { this.sbLuaLs.value = this.statusbarService.addEntry(luaEntry, 'autolua2.status.luals', StatusbarAlignment.LEFT, 96); }
+		} else {
+			this.sbLuaLs.clear();
+		}
 	}
 }
 

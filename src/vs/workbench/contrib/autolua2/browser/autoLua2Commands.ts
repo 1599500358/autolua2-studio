@@ -3,9 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { Codicon } from '../../../../base/common/codicons.js';
-import { isWindows } from '../../../../base/common/platform.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
 import { isCodeEditor } from '../../../../editor/browser/editorBrowser.js';
@@ -21,17 +19,22 @@ import { INotificationService, Severity } from '../../../../platform/notificatio
 import { IProgressService, ProgressLocation } from '../../../../platform/progress/common/progress.js';
 import { IQuickInputService, IQuickPickItem } from '../../../../platform/quickinput/common/quickInput.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
-import { FULL_APP_PACKAGE, STANDALONE_PKG_PREFIX } from '../../../../platform/autolua2/common/autolua2.js';
+import {
+	AGENT_APP_PACKAGE,
+	ERR_AGENT_APK_NOT_FOUND,
+	IAutoLua2ConnectResult,
+	resolveProjectPackageId,
+} from '../../../../platform/autolua2/common/autolua2.js';
 import {
 	AutoLuaProject,
 	ManagedDevice,
 	ProjectTemplateKind,
 	formatAleState,
 } from '../../../../platform/autolua2/common/autolua2TypesModel.js';
+import { buildLuaEntrySnippet } from '../../../../platform/autolua2/common/luaDebugHook.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IHostService } from '../../../services/host/browser/host.js';
 import { IDebugService } from '../../debug/common/debug.js';
-import { ITerminalService } from '../../terminal/browser/terminal.js';
 import {
 	AUTOLUA2_WORKER_PAUSED,
 	AUTOLUA2_WORKER_RUNNING,
@@ -41,6 +44,7 @@ import {
 	isWorkerBusyState,
 	joinFsPath,
 	toFileUri,
+	waitForWorkerIdle,
 } from './autoLua2Service.js';
 import {
 	AUTOLUA2_CONTROL_VIEW_ID,
@@ -49,40 +53,6 @@ import {
 } from './autoLua2Views.js';
 
 const CATEGORY = localize2('autolua2.category', "AutoLua2");
-
-function quoteCmdArg(value: string): string {
-	if (/[\s"&|<>^%]/.test(value)) {
-		return `"${value.replace(/"/g, '""')}"`;
-	}
-	return value;
-}
-
-function quotePosixArg(value: string): string {
-	return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-async function waitForWorkerIdle(service: IAutoLua2WorkbenchService, deviceId: string, timeoutMs = 3000): Promise<void> {
-	const cur = service.getDeviceById(deviceId);
-	if (!cur || !isWorkerBusyState(cur.workerState)) {
-		return;
-	}
-	await new Promise<void>(resolve => {
-		let done = false;
-		const finish = () => {
-			if (done) { return; }
-			done = true;
-			clearTimeout(timer);
-			sub.dispose();
-			resolve();
-		};
-		const timer = setTimeout(finish, timeoutMs);
-		const sub = service.onDidWorkerStateChange(ev => {
-			if (ev.deviceId === deviceId && !isWorkerBusyState(ev.state)) {
-				finish();
-			}
-		});
-	});
-}
 
 function isProjectArg(arg: unknown): arg is AutoLuaProject {
 	return Boolean(arg && typeof arg === 'object' && 'rootPath' in arg && 'packageJson' in arg);
@@ -214,158 +184,84 @@ async function pickDevice(accessor: ServicesAccessor, arg?: unknown): Promise<Ma
 async function pickTargetPackage(accessor: ServicesAccessor, dev: ManagedDevice): Promise<string | undefined> {
 	const service = accessor.get(IAutoLua2WorkbenchService);
 	const qp = accessor.get(IQuickInputService);
-	const installed = dev.adbInfo?.autoluaPackages ?? (await service.backend.inspectAdbDevice(dev.adbSerial!)).autoluaPackages ?? [];
+	const info = dev.adbInfo?.autoluaPackages ? dev.adbInfo : await service.backend.inspectAdbDevice(dev.adbSerial!);
+	const installed = info.autoluaPackages ?? [];
 	if (installed.length === 0) {
-		throw new Error('设备上未检测到已安装的 AutoLua2 或独立版 APK (com.autolua.*)。');
+		throw new Error('设备上未检测到已安装的 AutoLua2 Agent 或独立版 APK。');
 	}
 	if (installed.length === 1) {
 		return installed[0];
 	}
+	const metaByPkg = new Map((info.standalonePackages ?? []).map(m => [m.packageName, m]));
 	const picked = await qp.pick(
-		installed.map(pkg => ({ label: pkg, description: pkg === FULL_APP_PACKAGE ? '完整版 App' : '独立版 Standalone App' })),
+		installed.map(pkg => {
+			const meta = metaByPkg.get(pkg);
+			const desc = pkg === AGENT_APP_PACKAGE
+				? 'AutoLua2 Agent (联调版)'
+				: meta?.projectName ? `独立版 · ${meta.projectName}` : '独立版 Standalone App';
+			return { label: pkg, description: desc };
+		}),
 		{ placeHolder: '选择目标应用包名' }
 	);
 	return picked?.label;
-}
-
-function isAuthFailureError(err: unknown): boolean {
-	const msg = err instanceof Error ? err.message : String(err);
-	return msg.includes('调试认证失败');
-}
-
-function sleepCancellable(ms: number, token: CancellationToken): Promise<boolean> {
-	if (token.isCancellationRequested) {
-		return Promise.resolve(false);
-	}
-	return new Promise<boolean>(resolve => {
-		const timer = setTimeout(() => {
-			sub.dispose();
-			resolve(!token.isCancellationRequested);
-		}, ms);
-		const sub = token.onCancellationRequested(() => {
-			clearTimeout(timer);
-			sub.dispose();
-			resolve(false);
-		});
-	});
 }
 
 async function connectDeviceWithAutoSetup(
 	accessor: ServicesAccessor,
 	dev: ManagedDevice,
 	opts: { useAdbForward: boolean }
-): Promise<{ device: ManagedDevice; installedNow: boolean; missingOverlay: boolean } | undefined> {
+): Promise<IAutoLua2ConnectResult | undefined> {
 	const service = accessor.get(IAutoLua2WorkbenchService);
 	const progressService = accessor.get(IProgressService);
 	const fileDialog = accessor.get(IFileDialogService);
 
-	const cts = new CancellationTokenSource();
-	const token = cts.token;
-	try {
-		return await progressService.withProgress(
-			{ location: ProgressLocation.Notification, title: `正在连接 ${dev.name}`, cancellable: true },
-			async progress => {
-			if (!dev.adbSerial) {
-				progress.report({ message: '正在连接 TCP 调试服务...' });
-				const connected = await service.backend.connectDevice(dev.id, { useAdbForward: false });
-				return { device: connected, installedNow: false, missingOverlay: false };
-			}
+	let cancelled = false;
 
-			const serial = dev.adbSerial;
-			progress.report({ message: '检查 ADB 设备状态...' });
-			const adbState = await service.backend.getAdbDeviceState(serial);
-			if (token.isCancellationRequested) { return undefined; }
-			if (adbState === 'unauthorized') {
-				throw new Error('ADB 设备未授权，请在模拟器/手机上点击允许 USB 调试后重试。');
-			}
-			if (adbState !== 'device') {
-				throw new Error(`ADB 设备当前不可用 (${adbState})，请确认模拟器已启动完成并刷新设备列表。`);
-			}
-
-			progress.report({ message: '检查 AutoLua2 安装状态...' });
-			const installed = await service.backend.isPackageInstalled(serial, FULL_APP_PACKAGE);
-			if (token.isCancellationRequested) { return undefined; }
-
-			let installedNow = false;
-			if (!installed) {
-				let apkPath = await service.backend.resolveFullApkPath(service.getActiveProject()?.rootPath);
-				if (!apkPath) {
-					progress.report({ message: '未找到本地 APK，请手动选择安装包...' });
+	return progressService.withProgress(
+		{ location: ProgressLocation.Notification, title: `正在连接 ${dev.name}`, cancellable: true },
+		async progress => {
+			const listener = service.backend.onDidConnectProgress(ev => {
+				if (ev.deviceId === dev.id) {
+					progress.report({ message: ev.message });
+				}
+			});
+			try {
+				const projectRoot = service.getActiveProject()?.rootPath;
+				let res: IAutoLua2ConnectResult;
+				try {
+					res = await service.backend.ensureConnected(dev.id, {
+						useAdbForward: opts.useAdbForward,
+						projectRoot,
+					});
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					if (cancelled || !msg.includes(ERR_AGENT_APK_NOT_FOUND)) {
+						throw err;
+					}
+					progress.report({ message: '未找到本地 AutoLua2 Agent APK，请手动选择安装包...' });
 					const picked = await fileDialog.showOpenDialog({
 						filters: [{ name: 'Android APK', extensions: ['apk'] }],
 						openLabel: '安装并连接',
 					});
-					if (!picked?.[0] || token.isCancellationRequested) {
+					if (!picked?.[0] || cancelled) {
 						return undefined;
 					}
-					apkPath = picked[0].fsPath;
-				}
-				const apkName = baseNameFsPath(apkPath);
-				progress.report({ message: `未检测到 AutoLua2，正在自动安装 ${apkName}...` });
-				service.logInfo(`[${dev.name}] 未检测到 ${FULL_APP_PACKAGE}，开始自动安装: ${apkPath}`);
-				const out = await service.backend.installApk(serial, apkPath);
-				service.logInfo(`[${dev.name}] 自动安装完成: ${out}`);
-				installedNow = true;
-				await service.backend.inspectAdbDevice(serial).catch(() => undefined);
-				if (token.isCancellationRequested) { return undefined; }
-			} else {
-				progress.report({ message: '正在尝试连接调试服务...' });
-				try {
-					const connected = await service.backend.connectDevice(dev.id, {
+					res = await service.backend.ensureConnected(dev.id, {
 						useAdbForward: opts.useAdbForward,
-						timeoutMs: 2500,
-						quiet: true,
+						projectRoot,
+						apkPath: picked[0].fsPath,
 					});
-					const hasOverlay = await service.backend.hasOverlayPermission(serial, FULL_APP_PACKAGE).catch(() => true);
-					return { device: connected, installedNow: false, missingOverlay: !hasOverlay };
-				} catch (err) {
-					if (isAuthFailureError(err)) {
-						throw err;
-					}
 				}
+				return res.cancelled || cancelled ? undefined : res;
+			} finally {
+				listener.dispose();
 			}
-
-			if (token.isCancellationRequested) { return undefined; }
-			progress.report({ message: '正在启动 AutoLua2 并拉起调试服务...' });
-			service.logInfo(`[${dev.name}] 正在启动 ${FULL_APP_PACKAGE} (AUTO_START_DEBUG)...`);
-			await service.backend.launchApp(serial, FULL_APP_PACKAGE, false, true);
-
-			const timeoutMs = 45000;
-			const deadline = Date.now() + timeoutMs;
-			if (!(await sleepCancellable(1500, token))) { return undefined; }
-
-			while (Date.now() < deadline) {
-				if (token.isCancellationRequested) { return undefined; }
-				const remainSec = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
-				progress.report({ message: `等待调试服务就绪 (${remainSec}s)，如模拟器弹出 Root 授权请点击「允许」...` });
-				try {
-					const connected = await service.backend.connectDevice(dev.id, {
-						useAdbForward: opts.useAdbForward,
-						timeoutMs: 2500,
-						quiet: true,
-					});
-					if (token.isCancellationRequested) {
-						await service.backend.disconnectDevice(dev.id).catch(() => undefined);
-						return undefined;
-					}
-					const hasOverlay = await service.backend.hasOverlayPermission(serial, FULL_APP_PACKAGE).catch(() => true);
-					return { device: connected, installedNow, missingOverlay: !hasOverlay };
-				} catch (err) {
-					if (isAuthFailureError(err)) {
-						throw err;
-					}
-				}
-				if (!(await sleepCancellable(1200, token))) { return undefined; }
-			}
-
-			const action = installedNow ? '已自动安装并启动' : '已启动';
-			throw new Error(`${action} AutoLua2，但等待调试服务超时 (45s)。请在模拟器中点击「允许」Root 授权，并确认「调试」页的「调试开发服务」（端口 ${dev.port}）已开启后重试连接。`);
 		},
-		() => cts.cancel()
+		() => {
+			cancelled = true;
+			void service.backend.cancelAutoConnect(dev.id);
+		}
 	);
-	} finally {
-		cts.dispose();
-	}
 }
 
 function promptMissingOverlay(
@@ -382,8 +278,8 @@ function promptMissingOverlay(
 	notify.prompt(Severity.Warning, message, [{
 		label: '立即通过 ADB 授权',
 		run: () => {
-			void service.backend.grantPermissions(serial, FULL_APP_PACKAGE).then(notes => {
-				service.logInfo(`权限授予 [${FULL_APP_PACKAGE}]: ${notes.join('; ')}`);
+			void service.backend.grantPermissions(serial, AGENT_APP_PACKAGE).then(notes => {
+				service.logInfo(`权限授予 [${AGENT_APP_PACKAGE}]: ${notes.join('; ')}`);
 				notify.info(`已尝试为 ${dev.name} 授予悬浮窗与通知权限`);
 			}, err => {
 				notify.error(`授权失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -397,11 +293,12 @@ function notifyConnected(
 	service: IAutoLua2WorkbenchService,
 	dev: ManagedDevice,
 	viaAdb: boolean,
-	res: { installedNow: boolean; missingOverlay: boolean }
+	res: { installedNow: boolean; upgradedNow?: boolean; missingOverlay: boolean }
 ): void {
-	const prefix = res.installedNow
-		? (viaAdb ? `已自动安装 AutoLua2 并通过 ADB 端口转发连接到: ${dev.name}` : `已自动安装 AutoLua2 并连接到设备: ${dev.name}`)
-		: (viaAdb ? `已通过 ADB 端口转发连接到: ${dev.name}` : `已连接到设备: ${dev.name}`);
+	const action = res.upgradedNow ? '已自动升级 AutoLua2 Agent 并' : res.installedNow ? '已自动安装 AutoLua2 Agent 并' : '已';
+	const prefix = viaAdb
+		? `${action}通过 ADB 端口转发连接到: ${dev.name}`
+		: `${action}连接到设备: ${dev.name}`;
 	if (res.missingOverlay) {
 		promptMissingOverlay(
 			notify,
@@ -414,19 +311,15 @@ function notifyConnected(
 	}
 }
 
-async function deploySingle(
+async function deployStandaloneAdb(
 	service: IAutoLua2WorkbenchService,
 	proj: AutoLuaProject,
-	dev: ManagedDevice,
-	method: 'http' | 'adb-full' | 'adb-standalone'
-): Promise<void> {
-	if (method === 'http') {
-		await service.backend.deployViaHttp(dev.id, proj.rootPath, proj.name, proj.version);
-	} else if (method === 'adb-full') {
-		await service.backend.deployViaAdb(dev.id, proj.rootPath, proj.name, proj.version, 'full', FULL_APP_PACKAGE);
-	} else {
-		await service.backend.deployViaAdb(dev.id, proj.rootPath, proj.name, proj.version, 'standalone');
-	}
+	dev: ManagedDevice
+): Promise<{ packageName: string; fileCount: number }> {
+	const pkgId = resolveProjectPackageId(proj.packageJson);
+	const preserve = proj.packageJson.android?.preserveConfigPaths;
+	const res = await service.backend.deployViaAdb(dev.id, proj.rootPath, proj.name, proj.version, pkgId, preserve);
+	return { packageName: res.packageName, fileCount: res.fileCount };
 }
 
 export function registerAutoLua2Commands(): void {
@@ -586,98 +479,11 @@ export function registerAutoLua2Commands(): void {
 
 	reg('autolua2.project.buildApk', '打包独立 APK (Standalone)', async (a, arg) => {
 		const service = a.get(IAutoLua2WorkbenchService);
-		const qp = a.get(IQuickInputService);
-		const notify = a.get(INotificationService);
-		const termService = a.get(ITerminalService);
-		const proj = await pickProject(a, arg);
-		if (!proj) { return; }
-		const repo = await service.backend.resolveEngineRepoPath(proj.rootPath);
-		if (!repo) {
-			notify.error('未找到 autolua2 安卓源码仓库（含 build_standalone.bat），请在设置 autolua2.engineRepoPath 中指定。');
-			return;
+		const proj = isProjectArg(arg) ? arg : service.getActiveProject();
+		if (proj) {
+			await service.setActiveProject(proj.id);
 		}
-		const appName = await qp.input({ prompt: '独立 APK 显示名称 (--app-name)', value: proj.name });
-		if (appName === undefined) { return; }
-		const defaultAppId = await service.backend.getStandalonePackageId(proj.name);
-		const appId = await qp.input({ prompt: 'Android 包名 (--app-id)', value: defaultAppId });
-		if (appId === undefined) { return; }
-
-		const abiPick = await qp.pick([
-			{ label: 'arm64-v8a（推荐，现代 64 位真机 / 最小包体）', value: 'arm64-v8a' },
-			{ label: 'arm64-v8a,armeabi-v7a（主流真机）', value: 'arm64-v8a,armeabi-v7a' },
-			{ label: 'x86,armeabi-v7a（模拟器 + 老真机）', value: 'x86,armeabi-v7a' },
-			{ label: 'x86（仅 32 位 x86 模拟器）', value: 'x86' },
-			{ label: 'armeabi-v7a', value: 'armeabi-v7a' },
-			{ label: '全架构（体积较大）', value: '' },
-		], { placeHolder: '选择目标 ABI 架构 (--abis)' });
-		if (!abiPick) { return; }
-
-		const launchPick = await qp.pick([
-			{ label: '启动后直接运行脚本（推荐，脚本内可调用 showUI）', flags: [] as string[] },
-			{ label: '启动后先显示配置 UI，不自动运行', flags: ['--show-ui', '--no-auto-run'] },
-			{ label: '启动后同时显示配置 UI 并自动运行', flags: ['--show-ui'] },
-		], { placeHolder: '选择独立 APK 启动行为' });
-		if (!launchPick) { return; }
-
-		const buildPick = await qp.pick([
-			{ label: 'Debug（默认调试签名，速度快）', release: false },
-			{ label: 'Release（发布包）', release: true },
-		], { placeHolder: '选择构建类型' });
-		if (!buildPick) { return; }
-
-		const extraOpts = await qp.pick([
-			{ label: '离线构建 (--offline)', flag: '--offline', picked: true },
-			{ label: '打包 ML Kit 中文 OCR 模型 (--include-ocr)', flag: '--include-ocr', picked: false },
-			{ label: '构建后自动安装到设备 (--install)', flag: '--install', picked: false },
-			{ label: '安装后自动启动 (--launch)', flag: '--launch', picked: false },
-		], { canPickMany: true, placeHolder: '可选构建参数' });
-		if (!extraOpts) { return; }
-
-		const args: string[] = ['--project', proj.rootPath];
-		if (appName.trim()) { args.push('--app-name', appName.trim()); }
-		if (appId.trim()) { args.push('--app-id', appId.trim()); }
-		if (abiPick.value) { args.push('--abis', abiPick.value); }
-		args.push(...launchPick.flags);
-		if (buildPick.release) { args.push('--release'); }
-		const flags = new Set(extraOpts.map(o => o.flag));
-		if (flags.has('--offline')) { args.push('--offline'); }
-		if (flags.has('--include-ocr')) { args.push('--include-ocr'); }
-		if (flags.has('--launch')) { args.push('--launch'); }
-		else if (flags.has('--install')) { args.push('--install'); }
-
-		const activeDev = service.getActiveDevice();
-		if ((flags.has('--install') || flags.has('--launch')) && activeDev?.adbSerial) {
-			args.push('--device', activeDev.adbSerial);
-		}
-
-		const term = await termService.createTerminal({
-			cwd: toFileUri(repo),
-			config: { name: `AutoLua2 Build: ${proj.name}`, executable: isWindows ? 'cmd.exe' : undefined },
-		});
-		termService.setActiveInstance(term);
-		await termService.revealActiveTerminal();
-		let cmdLine: string;
-		if (isWindows) {
-			cmdLine = `build_standalone.bat ${args.map(quoteCmdArg).join(' ')}`;
-		} else {
-			const showUi = launchPick.flags.includes('--show-ui');
-			const autoRun = !launchPick.flags.includes('--no-auto-run');
-			const gArgs: string[] = [
-				`./gradlew`,
-				`:app:assembleStandalone${buildPick.release ? 'Release' : 'Debug'}`,
-				quotePosixArg(`-PstandaloneProject=${proj.rootPath}`),
-				quotePosixArg(`-PstandaloneAutoRun=${autoRun}`),
-				quotePosixArg(`-PstandaloneShowUi=${showUi}`),
-			];
-			if (appName.trim()) { gArgs.push(quotePosixArg(`-PstandaloneAppName=${appName.trim()}`)); }
-			if (appId.trim()) { gArgs.push(quotePosixArg(`-PstandaloneAppId=${appId.trim()}`)); }
-			if (abiPick.value) { gArgs.push(quotePosixArg(`-PstandaloneAbis=${abiPick.value}`)); }
-			if (flags.has('--include-ocr')) { gArgs.push(quotePosixArg('-PstandaloneIncludeOcr=true')); }
-			if (flags.has('--offline')) { gArgs.push('--offline'); }
-			cmdLine = gArgs.join(' ');
-		}
-		await term.sendText(cmdLine, true);
-		service.logInfo(`已在终端启动独立 APK 打包: ${cmdLine}`);
+		await service.openBuildEditor(proj?.rootPath);
 	}, { icon: Codicon.package });
 
 	reg('autolua2.project.editMeta', '编辑项目信息 (package.json)', async (a, arg) => {
@@ -919,17 +725,17 @@ export function registerAutoLua2Commands(): void {
 		await a.get(IDialogService).info(`设备信息: ${dev.name}`, lines.join('\n'));
 	}, { icon: Codicon.info });
 
-	reg('autolua2.device.launchApp', '启动设备上 AutoLua2 应用', async (a, arg) => {
+	reg('autolua2.device.launchApp', '启动设备上 AutoLua2 Agent / 独立应用', async (a, arg) => {
 		const service = a.get(IAutoLua2WorkbenchService);
 		const dev = await pickDevice(a, arg);
 		if (!dev?.adbSerial) { throw new Error('该设备未关联 ADB。'); }
 		const pkg = await pickTargetPackage(a, dev);
 		if (!pkg) { return; }
 		let uiOnly = false;
-		if (pkg.startsWith(STANDALONE_PKG_PREFIX)) {
+		if (pkg !== AGENT_APP_PACKAGE) {
 			const mode = await a.get(IQuickInputService).pick([
-				{ label: '正常启动（直接运行脚本）', uiOnly: false },
-				{ label: '仅打开配置 UI (OPEN_UI_ONLY)', uiOnly: true },
+				{ label: '正常启动（按 launchMode 运行）', uiOnly: false },
+				{ label: '仅打开配置首页 (OPEN_UI_ONLY)', uiOnly: true },
 			], { placeHolder: `启动 ${pkg}` });
 			if (!mode) { return; }
 			uiOnly = mode.uiOnly;
@@ -1018,7 +824,7 @@ export function registerAutoLua2Commands(): void {
 			return;
 		}
 		const picked = await a.get(IQuickInputService).pick(
-			list.map(r => ({ label: `${r.name} (v${r.version})`, description: `${r.kind === 'standalone' ? '独立版' : '完整版'} · ${r.packageName}`, detail: r.remotePath, entry: r })),
+			list.map(r => ({ label: `${r.name} (v${r.version})`, description: `独立版 · ${r.packageName}`, detail: r.remotePath, entry: r })),
 			{ placeHolder: `设备 [${dev.name}] 已部署项目（共 ${list.length} 个）` }
 		);
 		if (picked) {
@@ -1076,7 +882,11 @@ export function registerAutoLua2Commands(): void {
 			await waitForWorkerIdle(service, dev.id, 3000);
 		}
 		service.showLogs(true);
-		await service.backend.runCode(dev.id, 'loadfile("init.lua")()\nloadfile("main.lua")()');
+		const entryCode = buildLuaEntrySnippet({
+			initEntry: proj.packageJson.initEntry,
+			mainEntry: proj.packageJson.mainEntry,
+		});
+		await service.backend.runCode(dev.id, entryCode);
 		service.logInfo(`已在 [${dev.name}] 上运行项目: ${proj.name} v${proj.version}`);
 	}, {
 		icon: Codicon.play,
@@ -1193,30 +1003,36 @@ export function registerAutoLua2Commands(): void {
 		],
 	});
 
-	reg('autolua2.script.deploy', '下发项目到设备', async (a, arg) => {
+	reg('autolua2.script.deploy', '热推更新到独立 App (ADB)', async (a, arg) => {
 		const service = a.get(IAutoLua2WorkbenchService);
 		const proj = isDeviceArg(arg) ? await pickProject(a) : await pickProject(a, arg);
 		if (!proj) { return; }
-		const dev = isDeviceArg(arg) ? (service.getDeviceById(arg.id) ?? arg) : await pickDevice(a);
+		let dev: ManagedDevice | undefined;
+		if (isDeviceArg(arg)) {
+			dev = service.getDeviceById(arg.id) ?? arg;
+		} else {
+			const adbDevices = service.getDevices().filter(d => Boolean(d.adbSerial));
+			const active = service.getActiveDevice();
+			if (active?.adbSerial) {
+				dev = active;
+			} else if (adbDevices.length === 1) {
+				dev = adbDevices[0];
+			} else {
+				dev = await pickDevice(a);
+			}
+		}
 		if (!dev) { return; }
-		const options: Array<IQuickPickItem & { method: 'http' | 'adb-full' | 'adb-standalone' }> = [];
-		if (dev.host || dev.connected || dev.adbSerial) {
-			options.push({ label: 'HTTP 调试接口下发 ZIP (POST /<projectName>)', description: '需 App 开启调试服务，上限 10 MiB', method: 'http' });
+		if (!dev.adbSerial) {
+			throw new Error('热推更新到独立 App 需要设备关联 ADB 序列号（请通过 USB 或无线 ADB 连接）。');
 		}
-		if (dev.adbSerial) {
-			const pkgId = await service.backend.getStandalonePackageId(proj.name);
-			options.push(
-				{ label: 'ADB 直推 → 完整版 AutoLua2 App', description: '保留已有 res/config.json，更新 configure.json', method: 'adb-full' },
-				{ label: 'ADB 直推 → 独立版 Standalone App', description: `${pkgId}（保留 config.json 并写入 stamp）`, method: 'adb-standalone' }
-			);
-		}
-		if (options.length === 0) { throw new Error('目标设备既无 IP/调试连接也无 ADB 序列号，无法下发。'); }
-		const picked = options.length === 1 ? options[0] : await a.get(IQuickInputService).pick(options, { placeHolder: `下发 ${proj.name} 到 ${dev.name}` });
-		if (!picked) { return; }
-		await a.get(IProgressService).withProgress({ location: ProgressLocation.Notification, title: `正在下发 ${proj.name} → ${dev.name}...` }, async () => {
-			await deploySingle(service, proj, dev, picked.method);
-		});
-		a.get(INotificationService).info(`下发成功: ${proj.name} v${proj.version} → ${dev.name}`);
+		const pkgId = resolveProjectPackageId(proj.packageJson);
+		await a.get(IProgressService).withProgress(
+			{ location: ProgressLocation.Notification, title: `正在热推 ${proj.name} → ${dev.name} (${pkgId})...` },
+			async () => {
+				const res = await deployStandaloneAdb(service, proj, dev!);
+				a.get(INotificationService).info(`热推成功: ${proj.name} v${proj.version} → ${dev!.name} (${res.packageName}, ${res.fileCount} 文件)`);
+			}
+		);
 	}, {
 		icon: Codicon.cloudUpload,
 		menu: [
@@ -1225,30 +1041,24 @@ export function registerAutoLua2Commands(): void {
 		],
 	});
 
-	reg('autolua2.script.deployBatch', '批量下发到多台设备', async (a, arg) => {
+	reg('autolua2.script.deployBatch', '批量热推到独立 App (ADB)', async (a, arg) => {
 		const service = a.get(IAutoLua2WorkbenchService);
 		const qp = a.get(IQuickInputService);
 		const proj = await pickProject(a, arg);
 		if (!proj) { return; }
-		const devices = service.getDevices().filter(d => d.connected || d.host || d.adbSerial);
-		if (devices.length === 0) { throw new Error('没有可下发的设备。'); }
+		const devices = service.getDevices().filter(d => Boolean(d.adbSerial));
+		if (devices.length === 0) { throw new Error('没有可用的 ADB 设备。'); }
 		const pickedDevs = await qp.pick(
-			devices.map(d => ({ label: d.name, description: d.connected ? '已连接' : d.adbSerial ? 'ADB' : 'HTTP', device: d, picked: d.connected })),
-			{ canPickMany: true, placeHolder: `选择要批量下发 ${proj.name} 的设备` }
+			devices.map(d => ({ label: d.name, description: d.adbSerial ?? 'ADB', device: d, picked: true })),
+			{ canPickMany: true, placeHolder: `选择要批量热推 ${proj.name} 的 ADB 设备` }
 		);
 		if (!pickedDevs?.length) { return; }
-		const methodPick = await qp.pick([
-			{ label: 'HTTP 调试接口（默认）', method: 'http' as const },
-			{ label: 'ADB 直推 → 完整版 App', method: 'adb-full' as const },
-			{ label: 'ADB 直推 → 独立版 App', method: 'adb-standalone' as const },
-		], { placeHolder: '选择批量下发方式' });
-		if (!methodPick) { return; }
 		let ok = 0;
 		const failed: string[] = [];
-		await a.get(IProgressService).withProgress({ location: ProgressLocation.Notification, title: `批量下发 ${proj.name} (${pickedDevs.length} 台)...` }, async () => {
+		await a.get(IProgressService).withProgress({ location: ProgressLocation.Notification, title: `批量热推 ${proj.name} (${pickedDevs.length} 台)...` }, async () => {
 			await Promise.all(pickedDevs.map(async item => {
 				try {
-					await deploySingle(service, proj, item.device, methodPick.method);
+					await deployStandaloneAdb(service, proj, item.device);
 					ok++;
 				} catch (err) {
 					failed.push(`${item.device.name}: ${err instanceof Error ? err.message : String(err)}`);
@@ -1256,11 +1066,11 @@ export function registerAutoLua2Commands(): void {
 			}));
 		});
 		if (failed.length === 0) {
-			a.get(INotificationService).info(`批量下发完成：${ok}/${pickedDevs.length} 台成功。`);
+			a.get(INotificationService).info(`批量热推完成：${ok}/${pickedDevs.length} 台成功。`);
 		} else {
-			service.logError(`批量下发部分失败:\n${failed.join('\n')}`);
+			service.logError(`批量热推部分失败:\n${failed.join('\n')}`);
 			service.showLogs(false);
-			a.get(INotificationService).warn(`批量下发完成：${ok} 成功，${failed.length} 失败（详见日志）。`);
+			a.get(INotificationService).warn(`批量热推完成：${ok} 成功，${failed.length} 失败（详见日志）。`);
 		}
 	}, { icon: Codicon.broadcast });
 
@@ -1277,7 +1087,11 @@ export function registerAutoLua2Commands(): void {
 		);
 		if (!picked?.length) { return; }
 		service.showLogs(true);
-		await Promise.all(picked.map(item => service.backend.runCode(item.device.id, 'loadfile("init.lua")()\nloadfile("main.lua")()')));
+		const entryCode = buildLuaEntrySnippet({
+			initEntry: proj.packageJson.initEntry,
+			mainEntry: proj.packageJson.mainEntry,
+		});
+		await Promise.all(picked.map(item => service.backend.runCode(item.device.id, entryCode)));
 		a.get(INotificationService).info(`已向 ${picked.length} 台设备发送运行指令。`);
 	}, { icon: Codicon.runAll });
 
@@ -1323,6 +1137,57 @@ export function registerAutoLua2Commands(): void {
 		icon: Codicon.eye,
 		menu: [{ id: MenuId.EditorContext, when: ContextKeyExpr.and(isLua, EditorContextKeys.hasNonEmptySelection), group: 'autolua2', order: 2 }],
 	});
+
+	reg('autolua2.nodeInspector.open', '打开节点检视器 (UiAutomator)', async (a, arg) => {
+		await a.get(IAutoLua2WorkbenchService).openNodeInspector(isDeviceArg(arg) ? arg.id : undefined, false);
+	}, { icon: Codicon.listTree });
+
+	reg('autolua2.nodeInspector.captureAndOpen', '抓取并打开节点检视器', async (a, arg) => {
+		await a.get(IAutoLua2WorkbenchService).openNodeInspector(isDeviceArg(arg) ? arg.id : undefined, true);
+	}, { icon: Codicon.listTree });
+
+	reg('autolua2.uiDesigner.open', '打开声明式 UI 预览 (ui.json)', async (a, arg) => {
+		const service = a.get(IAutoLua2WorkbenchService);
+		const proj = isProjectArg(arg) ? arg : service.getActiveProject();
+		await service.openUiDesigner(proj?.rootPath);
+	}, { icon: Codicon.layout });
+
+	reg('autolua2.project.syncRes', '增量同步 res/ 资源到独立 App', async (a, arg) => {
+		const service = a.get(IAutoLua2WorkbenchService);
+		const proj = isDeviceArg(arg) ? await pickProject(a) : await pickProject(a, arg);
+		if (!proj) { return; }
+		const dev = isDeviceArg(arg) ? (service.getDeviceById(arg.id) ?? arg) : await pickDevice(a);
+		if (!dev) { return; }
+		if (!dev.adbSerial) {
+			throw new Error('增量同步 res/ 需要设备关联 ADB 序列号。');
+		}
+		const pkgId = resolveProjectPackageId(proj.packageJson);
+		await a.get(IProgressService).withProgress(
+			{ location: ProgressLocation.Notification, title: `正在增量同步 ${proj.name}/res → ${dev.name}...` },
+			async () => {
+				const res = await service.backend.syncIncrementalRes(dev.id, proj.rootPath, proj.name, pkgId);
+				a.get(INotificationService).info(`res/ 增量同步完成 (${dev.name}): 上传 ${res.uploaded}，跳过 ${res.skipped}，删除 ${res.deleted}`);
+			}
+		);
+	}, { icon: Codicon.sync });
+
+	reg('autolua2.device.activateShell', '通过 ADB Shell (UID 2000) 免 Root 激活引擎', async (a, arg) => {
+		const service = a.get(IAutoLua2WorkbenchService);
+		const dev = await pickDevice(a, arg);
+		if (!dev?.adbSerial) { throw new Error('免 Root ADB Shell 激活需要设备关联 ADB 序列号。'); }
+		const pkg = await pickTargetPackage(a, dev);
+		if (!pkg) { return; }
+		const msg = await a.get(IProgressService).withProgress(
+			{ location: ProgressLocation.Notification, title: `正在通过 ADB Shell 激活 ${pkg}...` },
+			async () => service.backend.activateAdbShellEngine(dev.adbSerial!, pkg)
+		);
+		service.logInfo(`ADB Shell 激活 [${dev.name} / ${pkg}]: ${msg}`);
+		a.get(INotificationService).info(msg);
+	}, { icon: Codicon.terminalCmd });
+
+	reg('autolua2.extensions.installLuaLS', '搜索安装 LuaLS 扩展 (sumneko.lua)', async a => {
+		await a.get(ICommandService).executeCommand('workbench.extensions.search', 'sumneko.lua');
+	}, { icon: Codicon.extensions });
 
 	reg('autolua2.logs.show', '打开 AutoLua2 输出日志', a => {
 		a.get(IAutoLua2WorkbenchService).showLogs(false);

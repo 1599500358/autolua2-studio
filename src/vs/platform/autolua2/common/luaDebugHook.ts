@@ -32,22 +32,41 @@ export interface PausedPayload {
   frames: PausedFrame[];
 }
 
-export function buildLuaDebugBootstrap(options: {
+function normalizeEntryForLoadfile(entry: string): string {
+  const norm = entry.replace(/\\/g, '/').trim().replace(/^\.\//, '');
+  return norm.startsWith('src/') ? norm.slice(4) : norm;
+}
+
+export function buildLuaEntrySnippet(options?: { initEntry?: string; mainEntry?: string }): string {
+  const rawInit = options?.initEntry === undefined ? 'src/init.lua' : options.initEntry;
+  const initFile = rawInit.trim() ? normalizeEntryForLoadfile(rawInit) : '';
+  const mainFile = normalizeEntryForLoadfile(options?.mainEntry?.trim() || 'src/main.lua') || 'main.lua';
+  if (initFile && initFile !== mainFile) {
+    return `do
+  local okInit, fnInit = pcall(loadfile, ${JSON.stringify(initFile)})
+  if okInit and type(fnInit) == "function" then fnInit() end
+  loadfile(${JSON.stringify(mainFile)})()
+end`;
+  }
+  return `loadfile(${JSON.stringify(mainFile)})()`;
+}
+
+export interface LuaDebugBuildOptions {
   mode: 'project' | 'file';
+  initEntry?: string;
+  mainEntry?: string;
   fileCode?: string;
   fileChunkName?: string;
   enableBreakpoints: boolean;
   stopOnEntry: boolean;
   breakpoints: BreakpointMap;
-}): string {
+}
+
+export function buildLuaDebugPayload(options: LuaDebugBuildOptions): { code: string; debugBootstrap?: string } {
   const hasAnyBp = Object.values(options.breakpoints).some((list) => list.length > 0);
   const entrySnippet =
     options.mode === 'project'
-      ? `do
-  local okInit, fnInit = pcall(loadfile, "init.lua")
-  if okInit and type(fnInit) == "function" then fnInit() end
-  loadfile("main.lua")()
-end`
+      ? buildLuaEntrySnippet({ initEntry: options.initEntry, mainEntry: options.mainEntry })
       : `do
   local __src = ${JSON.stringify(options.fileCode ?? '')}
   local __chunk, __err = load(__src, ${JSON.stringify(options.fileChunkName ?? 'main.lua')}, "t")
@@ -56,7 +75,7 @@ end`
 end`;
 
   if (!options.enableBreakpoints || (!hasAnyBp && !options.stopOnEntry)) {
-    return entrySnippet;
+    return { code: entrySnippet };
   }
 
   // Encode breakpoints table as a Lua literal so the hook needs no JSON parser for startup.
@@ -80,7 +99,7 @@ end`;
   //   q                 -> stop (raises "interrupt")
   //   e:<frameId>:<lua> -> evaluate expression in frame & wait again
   //   b:<luaTable>      -> replace breakpoints map & wait again
-  return `do
+  const hookScript = `do
   if type(debug) == "table" and type(debug.sethook) == "function" and type(loadresource) == "function" then
     local dbg = debug
     local rawLoadRes = loadresource
@@ -186,7 +205,7 @@ end`;
         if not info then break end
         local src = info.source or info.short_src or ""
         src = src:gsub("^@", ""):gsub("\\\\", "/")
-        if src ~= "bootstrap" and not src:find("=(eval)", 1, true) then
+        if src ~= "bootstrap" and src ~= "debug_bootstrap" and not src:find("=(eval)", 1, true) then
           local locals, upvals = {}, {}
           local li = 1
           while li <= 40 do
@@ -262,7 +281,7 @@ end`;
       inHook = true
       local info = dbg.getinfo(2, "S")
       local rawSrc = info and info.source or ""
-      if rawSrc == "bootstrap" or rawSrc == "=[C]" or rawSrc:sub(1, 2) == "=(" then
+      if rawSrc == "bootstrap" or rawSrc == "debug_bootstrap" or rawSrc == "=[C]" or rawSrc:sub(1, 2) == "=(" then
         inHook = false
         return
       end
@@ -290,8 +309,13 @@ end`;
 
     dbg.sethook(hook, "l")
   end
-end
-${entrySnippet}`;
+end`;
+  return { code: entrySnippet, debugBootstrap: hookScript };
+}
+
+export function buildLuaDebugBootstrap(options: LuaDebugBuildOptions): string {
+  const { code, debugBootstrap } = buildLuaDebugPayload(options);
+  return debugBootstrap ? `${debugBootstrap}\n${code}` : code;
 }
 
 export function serializeBreakpointsToLua(breakpoints: BreakpointMap): string {

@@ -17,7 +17,7 @@ import {
 	DBG_RESOURCE_PREFIX,
 	PausedFrame,
 	PausedPayload,
-	buildLuaDebugBootstrap,
+	buildLuaDebugPayload,
 	serializeBreakpointsToLua,
 } from '../../../../platform/autolua2/common/luaDebugHook.js';
 import { AbstractDebugAdapter } from '../../debug/common/abstractDebugAdapter.js';
@@ -28,7 +28,7 @@ import {
 	IDebugConfigurationProvider,
 	IDebugSession,
 } from '../../debug/common/debug.js';
-import { IAutoLua2WorkbenchService, baseNameFsPath, joinFsPath } from './autoLua2Service.js';
+import { IAutoLua2WorkbenchService, baseNameFsPath, joinFsPath, waitForWorkerIdle } from './autoLua2Service.js';
 
 interface IAutoLua2LaunchArgs {
 	mode?: 'project' | 'file' | 'ui' | 'project+ui';
@@ -105,7 +105,7 @@ export class AutoLua2DebugAdapter extends AbstractDebugAdapter {
 
 	private async resolveLocalSource(src: string): Promise<string | undefined> {
 		const cleaned = normalizeSlashes(src.replace(/^@/, '')).replace(/^\/+/, '');
-		if (!cleaned || cleaned === 'bootstrap') {
+		if (!cleaned || cleaned === 'bootstrap' || cleaned === 'debug_bootstrap') {
 			return undefined;
 		}
 		if (/^[a-zA-Z]:\//.test(cleaned) || src.startsWith('/')) {
@@ -276,7 +276,7 @@ export class AutoLua2DebugAdapter extends AbstractDebugAdapter {
 					} else if (this.activeDevice) {
 						const st = await this.service.backend.getWorkerState(this.activeDevice.id);
 						if (st === AleState.Idle) {
-							await this.service.backend.runCode(this.activeDevice.id, expr);
+							await this.service.backend.runCode(this.activeDevice.id, expr, { transient: true });
 							this.reply(req, { result: '(已发送至空闲引擎执行)', variablesReference: 0 });
 						} else {
 							this.reply(req, undefined, false, '脚本正在运行中；请在断点暂停后求值表达式。');
@@ -380,7 +380,13 @@ export class AutoLua2DebugAdapter extends AbstractDebugAdapter {
 			}
 
 			await this.output(`[AutoLua2] 正在连接设备: ${device.name}...`, 'console');
-			device = await this.service.backend.ensureConnected(device.id);
+			const connectRes = await this.service.backend.ensureConnected(device.id);
+			if (connectRes.cancelled) {
+				await this.output('[AutoLua2] 连接已取消。', 'console');
+				this.terminate();
+				return;
+			}
+			device = connectRes.device;
 			this.activeDevice = device;
 			await this.service.backend.setDebugInterceptEnabled(device.id, true);
 
@@ -471,11 +477,21 @@ export class AutoLua2DebugAdapter extends AbstractDebugAdapter {
 				throw new Error('未找到活动 AutoLua2 项目，请在左侧「项目管理」中新建或选择一个项目。');
 			}
 
-			const bootstrap = buildLuaDebugBootstrap({
+			const wantBreakpoints = args.enableBreakpoints ?? this.service.getEnableBreakpoints();
+			const totalBreakpoints = Object.values(this.breakpoints).reduce((sum, list) => sum + list.length, 0);
+			if (wantBreakpoints && totalBreakpoints === 0 && !args.stopOnEntry) {
+				await this.output(
+					'[AutoLua2] 提示：当前未设置断点且未开启 stopOnEntry，本次将以全速无钩子模式运行；如需动态命中断点，请先在行号左侧打断点或在 launch.json 设置 "stopOnEntry": true。',
+					'console'
+				);
+			}
+			const { code, debugBootstrap } = buildLuaDebugPayload({
 				mode: mode === 'file' ? 'file' : 'project',
+				initEntry: this.activeProject?.packageJson.initEntry,
+				mainEntry: this.activeProject?.packageJson.mainEntry,
 				fileCode,
 				fileChunkName,
-				enableBreakpoints: args.enableBreakpoints ?? this.service.getEnableBreakpoints(),
+				enableBreakpoints: wantBreakpoints,
 				stopOnEntry: Boolean(args.stopOnEntry),
 				breakpoints: this.breakpoints,
 			});
@@ -484,14 +500,14 @@ export class AutoLua2DebugAdapter extends AbstractDebugAdapter {
 			if (curState !== AleState.Idle) {
 				await this.output('[AutoLua2] 检测到设备脚本正在运行，正在先中断旧任务...', 'console');
 				await this.service.backend.stopScript(device.id);
-				await new Promise(r => setTimeout(r, 300));
+				await waitForWorkerIdle(this.service, device.id, 3000);
 			}
 
 			await this.output(
 				`[AutoLua2] 启动执行: ${mode === 'file' ? baseNameFsPath(args.program!) : `${this.activeProject!.name} v${this.activeProject!.version}`}`,
 				'console'
 			);
-			await this.service.backend.runCode(device.id, bootstrap);
+			await this.service.backend.runCode(device.id, code, debugBootstrap ? { debugBootstrap } : undefined);
 		} catch (err) {
 			await this.output(`[AutoLua2] 启动失败: ${err instanceof Error ? err.message : String(err)}`, 'stderr');
 			this.service.logError('DAP 启动失败', err);

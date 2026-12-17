@@ -1,0 +1,14 @@
+{
+  "file": "autolua2-agent.apk",
+  "sourceFile": "autolua2_agent_0.3.0.apk",
+  "packageName": "com.autolua.autolua2",
+  "versionName": "0.3.0",
+  "versionCode": 2,
+  "variant": "debug",
+  "abis": [
+    "arm64-v8a",
+    "x86_64"
+  ],
+  "bytes": 29988142,
+  "builtAt": "2026-12-17T14:44:26.775Z"
+}

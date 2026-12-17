@@ -54,6 +54,12 @@ export class ProtoWriter {
     return this.writeVarint(value >>> 0);
   }
 
+  public writeBool(fieldNumber: number, value: boolean | undefined): this {
+    if (!value) return this;
+    this.writeTag(fieldNumber, WIRE_VARINT);
+    return this.writeVarint(1);
+  }
+
   public writeInt64(fieldNumber: number, value: number | bigint | undefined): this {
     if (!value) return this;
     this.writeTag(fieldNumber, WIRE_VARINT);
@@ -112,6 +118,10 @@ export class ProtoReader {
 
   public readInt32(): number {
     return Number(BigInt.asIntN(32, this.readVarintBigInt()));
+  }
+
+  public readBool(): boolean {
+    return this.readVarintBigInt() !== 0n;
   }
 
   public readInt64(): bigint {
@@ -199,6 +209,8 @@ export const InteractionType = {
   kSetRootDirCommand: 18,
   kScreenShotRequest: 19,
   kScreenShotResponse: 20,
+  kDumpNodeRequest: 21,
+  kDumpNodeResponse: 22,
 } as const;
 
 export const CodeType = {
@@ -259,6 +271,8 @@ export interface AuthorizationRequest {
 export interface AuthorizationResponse {
   code: number;
   message: string;
+  protocolVersion?: number;
+  engineVersion?: string;
 }
 
 export function encodeAuthorizationRequest(msg: AuthorizationRequest): Buffer {
@@ -278,7 +292,12 @@ export function decodeAuthorizationRequest(buf: Buffer): AuthorizationRequest {
 }
 
 export function encodeAuthorizationResponse(msg: AuthorizationResponse): Buffer {
-  return new ProtoWriter().writeInt32(1, msg.code).writeString(2, msg.message).finish();
+  return new ProtoWriter()
+    .writeInt32(1, msg.code)
+    .writeString(2, msg.message)
+    .writeUInt32(3, msg.protocolVersion)
+    .writeString(4, msg.engineVersion)
+    .finish();
 }
 
 export function decodeAuthorizationResponse(buf: Buffer): AuthorizationResponse {
@@ -288,6 +307,8 @@ export function decodeAuthorizationResponse(buf: Buffer): AuthorizationResponse 
     const { fieldNumber, wireType } = r.readTag();
     if (fieldNumber === 1 && wireType === WIRE_VARINT) out.code = r.readInt32();
     else if (fieldNumber === 2 && wireType === WIRE_LENGTH_DELIMITED) out.message = r.readString();
+    else if (fieldNumber === 3 && wireType === WIRE_VARINT) out.protocolVersion = r.readUInt32();
+    else if (fieldNumber === 4 && wireType === WIRE_LENGTH_DELIMITED) out.engineVersion = r.readString();
     else r.skip(wireType);
   }
   return out;
@@ -298,10 +319,17 @@ export function decodeAuthorizationResponse(buf: Buffer): AuthorizationResponse 
 export interface ExecuteCode {
   codeType: number;
   code: Buffer;
+  transient?: boolean;
+  debugBootstrap?: Buffer;
 }
 
 export function encodeExecuteCode(msg: ExecuteCode): Buffer {
-  return new ProtoWriter().writeInt32(2, msg.codeType).writeBytes(3, msg.code).finish();
+  return new ProtoWriter()
+    .writeInt32(2, msg.codeType)
+    .writeBytes(3, msg.code)
+    .writeBool(4, msg.transient)
+    .writeBytes(5, msg.debugBootstrap)
+    .finish();
 }
 
 export function decodeExecuteCode(buf: Buffer): ExecuteCode {
@@ -311,6 +339,8 @@ export function decodeExecuteCode(buf: Buffer): ExecuteCode {
     const { fieldNumber, wireType } = r.readTag();
     if (fieldNumber === 2 && wireType === WIRE_VARINT) out.codeType = r.readInt32();
     else if (fieldNumber === 3 && wireType === WIRE_LENGTH_DELIMITED) out.code = r.readBytes();
+    else if (fieldNumber === 4 && wireType === WIRE_VARINT) out.transient = r.readBool();
+    else if (fieldNumber === 5 && wireType === WIRE_LENGTH_DELIMITED) out.debugBootstrap = r.readBytes();
     else r.skip(wireType);
   }
   return out;
@@ -455,12 +485,35 @@ export function decodeLogCommand(buf: Buffer): LogCommand {
   return out;
 }
 
+export interface ScreenShotRequest {
+  format?: number; // 0 = PNG, 1 = JPEG
+  quality?: number; // 1..100
+  maxWidth?: number; // 0 = original
+}
+
+export function encodeScreenShotRequest(msg?: ScreenShotRequest): Buffer {
+  if (!msg) return Buffer.alloc(0);
+  return new ProtoWriter()
+    .writeUInt32(1, msg.format)
+    .writeUInt32(2, msg.quality)
+    .writeUInt32(3, msg.maxWidth)
+    .finish();
+}
+
 export interface ScreenShotResponse {
   data: Buffer;
+  format?: number;
+  width?: number;
+  height?: number;
 }
 
 export function encodeScreenShotResponse(msg: ScreenShotResponse): Buffer {
-  return new ProtoWriter().writeBytes(1, msg.data).finish();
+  return new ProtoWriter()
+    .writeBytes(1, msg.data)
+    .writeUInt32(2, msg.format)
+    .writeUInt32(3, msg.width)
+    .writeUInt32(4, msg.height)
+    .finish();
 }
 
 export function decodeScreenShotResponse(buf: Buffer): ScreenShotResponse {
@@ -469,6 +522,40 @@ export function decodeScreenShotResponse(buf: Buffer): ScreenShotResponse {
   while (r.hasMore()) {
     const { fieldNumber, wireType } = r.readTag();
     if (fieldNumber === 1 && wireType === WIRE_LENGTH_DELIMITED) out.data = r.readBytes();
+    else if (fieldNumber === 2 && wireType === WIRE_VARINT) out.format = r.readUInt32();
+    else if (fieldNumber === 3 && wireType === WIRE_VARINT) out.width = r.readUInt32();
+    else if (fieldNumber === 4 && wireType === WIRE_VARINT) out.height = r.readUInt32();
+    else r.skip(wireType);
+  }
+  return out;
+}
+
+export interface DumpNodeRequest {
+  id: number;
+  visibleOnly?: boolean;
+}
+
+export interface DumpNodeResponse {
+  id: number;
+  json: string;
+  error: string;
+}
+
+export function encodeDumpNodeRequest(msg: DumpNodeRequest): Buffer {
+  return new ProtoWriter()
+    .writeUInt32(1, msg.id)
+    .writeBool(2, msg.visibleOnly)
+    .finish();
+}
+
+export function decodeDumpNodeResponse(buf: Buffer): DumpNodeResponse {
+  const r = new ProtoReader(buf);
+  const out: DumpNodeResponse = { id: 0, json: '', error: '' };
+  while (r.hasMore()) {
+    const { fieldNumber, wireType } = r.readTag();
+    if (fieldNumber === 1 && wireType === WIRE_VARINT) out.id = r.readUInt32();
+    else if (fieldNumber === 2 && wireType === WIRE_LENGTH_DELIMITED) out.json = r.readString();
+    else if (fieldNumber === 3 && wireType === WIRE_LENGTH_DELIMITED) out.error = r.readString();
     else r.skip(wireType);
   }
   return out;

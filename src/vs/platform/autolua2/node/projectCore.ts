@@ -5,14 +5,21 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import {
+  ANDROID_APP_ID_REGEX,
+  resolveProjectPackageId,
+  toStandalonePackageId,
+} from '../common/autolua2.js';
+import {
   AutoLuaPackageJson,
   AutoLuaProject,
   ProjectTemplateKind,
   ProjectValidationIssue,
 } from '../common/autolua2TypesModel.js';
-import { MAX_KIT_FRAME_SIZE, MAX_WORKER_RX_FRAME_SIZE } from './framing.js';
+import { MAX_WORKER_RX_FRAME_SIZE } from './framing.js';
 import { collectProjectFiles, packageProjectToZip } from './zip.js';
 import { buildProjectTemplate } from '../common/templates.js';
+
+export { resolveProjectPackageId, toStandalonePackageId };
 
 async function isFile(p: string): Promise<boolean> {
   try {
@@ -149,17 +156,19 @@ export async function validateProject(
   const pkgPath = path.join(rootPath, 'package.json');
   let name = 'standalone';
   let version = '1.0.0';
+  let parsedPkg: AutoLuaPackageJson | undefined;
 
   if (!(await isFile(pkgPath))) {
     issues.push({ severity: 'error', file: 'package.json', message: '缺少必需文件 package.json' });
   } else {
     try {
       const parsed = JSON.parse(await fs.readFile(pkgPath, 'utf8')) as AutoLuaPackageJson;
+      parsedPkg = parsed;
       if (typeof parsed.name !== 'string' || !parsed.name.trim()) {
         issues.push({
           severity: 'error',
           file: 'package.json',
-          message: 'package.json 的 name 字段缺失或为空（手机端 ProjectManagerImp 会因此空指针崩溃）',
+          message: 'package.json 的 name 字段缺失或为空',
         });
       } else {
         name = parsed.name.trim();
@@ -170,10 +179,43 @@ export async function validateProject(
       if (typeof parsed.version === 'string' && parsed.version.trim()) {
         version = parsed.version.trim();
       } else {
-        issues.push({ severity: 'warning', file: 'package.json', message: '未填写 version，手机端将默认使用 v1.0' });
+        issues.push({ severity: 'warning', file: 'package.json', message: '未填写 version，打包时将默认使用 1.0.0' });
       }
       if (!parsed.description) {
-        issues.push({ severity: 'warning', file: 'package.json', message: '建议填写 description 以便在项目列表中识别' });
+        issues.push({ severity: 'warning', file: 'package.json', message: '建议填写 description 以便在项目列表和独立 App 关于页中展示' });
+      }
+      const appId = parsed.android?.applicationId?.trim();
+      if (appId && !ANDROID_APP_ID_REGEX.test(appId)) {
+        issues.push({
+          severity: 'error',
+          file: 'package.json',
+          message: `android.applicationId 格式无效: "${appId}"（需为合法的反向域名，如 com.example.myapp）`,
+        });
+      }
+      const vc = parsed.android?.versionCode;
+      if (vc !== undefined && (typeof vc !== 'number' || !Number.isInteger(vc) || vc < 1)) {
+        issues.push({
+          severity: 'error',
+          file: 'package.json',
+          message: `android.versionCode 必须是正整数（当前: ${String(vc)}）`,
+        });
+      }
+      const brandChecks: Array<[string, string | undefined]> = [
+        ['android.icon', parsed.android?.icon],
+        ['android.splash', parsed.android?.splash],
+        ['float.icon', parsed.float?.icon],
+      ];
+      for (const [label, spec] of brandChecks) {
+        const trimmed = spec?.trim();
+        if (!trimmed) continue;
+        const target = path.isAbsolute(trimmed) ? trimmed : path.join(rootPath, ...trimmed.replace(/\\/g, '/').replace(/^\.\//, '').split('/'));
+        if (!(await isFile(target))) {
+          issues.push({
+            severity: 'warning',
+            file: trimmed,
+            message: `${label} 指向的图片资源不存在: ${trimmed}`,
+          });
+        }
       }
     } catch (e) {
       issues.push({
@@ -184,21 +226,28 @@ export async function validateProject(
     }
   }
 
-  const requiredFiles = ['src/init.lua', 'src/main.lua'];
-  for (const rel of requiredFiles) {
-    if (!(await isFile(path.join(rootPath, ...rel.split('/'))))) {
-      issues.push({ severity: 'error', file: rel, message: `缺少必需入口文件 ${rel}` });
-    }
+  const normRel = (p: string) => p.replace(/\\/g, '/').trim().replace(/^\.\//, '');
+  const mainEntry = normRel(parsedPkg?.mainEntry?.trim() || 'src/main.lua');
+  if (!(await isFile(path.join(rootPath, ...mainEntry.split('/'))))) {
+    issues.push({ severity: 'error', file: mainEntry, message: `缺少必需主入口文件 ${mainEntry}` });
+  }
+  const hasExplicitInit = parsedPkg ? Object.prototype.hasOwnProperty.call(parsedPkg, 'initEntry') : false;
+  const initEntry = hasExplicitInit ? normRel(parsedPkg?.initEntry ?? '') : 'src/init.lua';
+  if (initEntry && !(await isFile(path.join(rootPath, ...initEntry.split('/'))))) {
+    issues.push({
+      severity: hasExplicitInit ? 'error' : 'warning',
+      file: initEntry,
+      message: `未找到初始化入口 ${initEntry}（如不需要可将 initEntry 设为空字符串 ""）`,
+    });
   }
 
-  for (const rel of ['ui/init.lua', 'ui/main.lua']) {
-    if (!(await isFile(path.join(rootPath, ...rel.split('/'))))) {
-      issues.push({
-        severity: 'warning',
-        file: rel,
-        message: `缺少 ${rel}（完整版 App 打开项目配置页或 showUI 弹窗需要该文件）`,
-      });
-    }
+  const uiEntry = normRel(parsedPkg?.uiEntry?.trim() || 'ui/main.lua');
+  if (!(await isFile(path.join(rootPath, ...uiEntry.split('/'))))) {
+    issues.push({
+      severity: 'warning',
+      file: uiEntry,
+      message: `缺少 ${uiEntry}（独立 App 首页配置界面或 UI:openProjectUi 弹窗将显示空状态）`,
+    });
   }
 
   const files = await collectProjectFiles(rootPath, excludePatterns);
@@ -208,28 +257,12 @@ export async function validateProject(
       issues.push({
         severity: 'warning',
         file: rel,
-        message: `单文件体积为 ${(stat.size / 1024 / 1024).toFixed(2)} MiB，接近/超过 C++ DebugService 2 MiB 帧上限，远程动态拉取可能失败（建议打包下发）。`,
+        message: `单文件体积为 ${(stat.size / 1024 / 1024).toFixed(2)} MiB，接近/超过 C++ DebugService 2 MiB 帧上限，远程动态拉取可能失败（建议打包独立 APK）。`,
       });
     }
   }
 
   const packaged = await packageProjectToZip(rootPath, excludePatterns, name, version);
-  if (packaged.buffer.length > MAX_KIT_FRAME_SIZE) {
-    issues.push({
-      severity: 'warning',
-      message: `打包后的 ZIP 为 ${(packaged.buffer.length / 1024 / 1024).toFixed(2)} MiB，超过 HTTP 调试接口上限 10 MiB，请改用 ADB 直接推送。`,
-    });
-  }
 
   return { issues, zipSize: packaged.buffer.length, fileCount: packaged.files.length };
-}
-
-export function toStandalonePackageId(projectName: string): string {
-  const cleaned = projectName
-    .toLowerCase()
-    .replace(/[^a-z0-9_]/g, '_')
-    .replace(/_+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  if (!cleaned) return 'com.autolua.standalone.app';
-  return `com.autolua.standalone.${/^[0-9]/.test(cleaned) ? `p_${cleaned}` : cleaned}`;
 }

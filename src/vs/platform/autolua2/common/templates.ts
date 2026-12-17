@@ -21,6 +21,9 @@ const DEFAULT_LUARC = JSON.stringify(
       'Ocr',
       'Http',
       'Log',
+      'App',
+      'json',
+      'tickCount',
       'FloatController',
       'FindOrder',
       'KeyCode',
@@ -67,22 +70,18 @@ local config = {
     remark = "",
 }
 
-local function encode(tbl)
-    local function esc(s)
-        return '"' .. tostring(s or ""):gsub('\\\\', '\\\\\\\\'):gsub('"', '\\\\"') .. '"'
-    end
-    return string.format('{\\n  "enabled": %s,\\n  "delayMs": %s,\\n  "remark": %s\\n}\\n',
-        esc(tbl.enabled), esc(tbl.delayMs), esc(tbl.remark))
-end
-
 local function loadConfig()
     if not (io and io.open) then return end
     local f = io.open(configPath, "r")
     if not f then return end
     local raw = f:read("*a")
     f:close()
-    for k, v in (raw or ""):gmatch('"([^"]+)"%s*:%s*"([^"]*)"') do
-        config[k] = v
+    if type(raw) ~= "string" or raw == "" then return end
+    local ok, parsed = pcall(json.decode, raw)
+    if ok and type(parsed) == "table" then
+        for k, v in pairs(parsed) do
+            config[k] = v
+        end
     end
 end
 
@@ -91,9 +90,12 @@ local function saveConfig(msg)
     if io and io.open then
         local f = io.open(configPath, "w")
         if f then
-            f:write(encode(config))
+            local ok, text = pcall(json.encode, config, true)
+            if ok and type(text) == "string" then
+                f:write(text .. "\\n")
+            end
             f:close()
-            if statusLabel then statusLabel:text(msg or "配置已保存") end
+            if statusLabel then statusLabel:text(ok and (msg or "配置已保存") or "配置序列化失败") end
             return
         end
     end
@@ -154,11 +156,7 @@ window:addView(scroll)
 `;
 
 const LAZYMAN_MAIN = `-- 懒人精灵兼容模板 (src/main.lua)
-
--- 引擎已内置平滑且可中断的 swipe(x1, y1, x2, y2, durMs)
-local function swipeSmooth(x1, y1, x2, y2, durMs)
-    swipe(x1, y1, x2, y2, durMs or 300)
-end
+-- 提示：引擎已内置平滑且可中断的 swipe(x1, y1, x2, y2, durMs)，可直接调用。
 
 -- 将懒人精灵多点找色表转换为 AutoLua2 findFeature 调用
 local function mFindMultiColor(desc, doTap)
@@ -223,9 +221,10 @@ export function buildProjectTemplate(
       name,
       version,
       description: description || `${name} AutoLua2 自动化脚本`,
+      initEntry: 'src/init.lua',
+      mainEntry: 'src/main.lua',
       uiEntry: 'ui/main.lua',
       preloadEntry: 'ui/init.lua',
-      mainEntry: 'src/main.lua',
     },
     null,
     2
@@ -255,7 +254,7 @@ export function buildProjectTemplate(
     files.push(
       {
         relativePath: 'src/main.lua',
-        content: `-- ${name} 主脚本 (src/main.lua)\nlocal function loadConfig()\n    local cfg = { enabled = "true", delayMs = "1000", remark = "" }\n    local ok, raw = pcall(loadresource, "config.json")\n    if ok and type(raw) == "string" then\n        for k, v in raw:gmatch('"([^"]+)"%s*:%s*"([^"]*)"') do cfg[k] = v end\n    end\n    return cfg\nend\n\nlocal cfg = loadConfig()\nlocal delayMs = tonumber(cfg.delayMs) or 1000\nprint("配置已加载: enabled=" .. cfg.enabled .. ", delayMs=" .. delayMs)\nif UI then pcall(function() UI:showToast("${name} 已启动", 0) end) end\n\nwhile cfg.enabled == "true" do\n    if isChangeDirection() then resetScreen(0, 0) end\n    print("运行中...", os.date("%H:%M:%S"))\n    sleep(delayMs)\nend\nprint("主循环未启用，脚本退出")\n`,
+        content: `-- ${name} 主脚本 (src/main.lua)\nlocal function loadConfig()\n    local cfg = { enabled = "true", delayMs = "1000", remark = "" }\n    local ok, raw = pcall(loadresource, "config.json")\n    if ok and type(raw) == "string" and raw ~= "" then\n        local dok, parsed = pcall(json.decode, raw)\n        if dok and type(parsed) == "table" then\n            for k, v in pairs(parsed) do cfg[k] = v end\n        end\n    end\n    return cfg\nend\n\nlocal cfg = loadConfig()\nlocal delayMs = tonumber(cfg.delayMs) or 1000\nprint("配置已加载: enabled=" .. tostring(cfg.enabled) .. ", delayMs=" .. delayMs)\nif UI then pcall(function() UI:showToast("${name} 已启动", 0) end) end\n\nwhile tostring(cfg.enabled) == "true" do\n    if isChangeDirection() then resetScreen(0, 0) end\n    print("运行中...", os.date("%H:%M:%S"))\n    sleep(delayMs)\nend\nprint("主循环未启用，脚本退出")\n`,
       },
       { relativePath: 'ui/main.lua', content: MLN_UI_MAIN }
     );
