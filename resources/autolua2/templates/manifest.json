@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-17T14:01:00.901Z",
+  "updatedAt": "2026-12-17T15:41:14.581Z",
   "templates": [
     {
       "id": "release-arm64-v8a-noocr",
@@ -15,9 +15,9 @@
       "placeholderAppName": "AutoLuaTemplate",
       "placeholderProjectName": "autolua_template",
       "launcherIconEntry": "res/F4.png",
-      "bytes": 4258151,
-      "sha256": "af05da247e7bdbb8452a835b35ee1eda291b4641f02f707428ff689c4eb53d26",
-      "builtAt": "2026-12-17T13:56:43.003Z"
+      "bytes": 4265011,
+      "sha256": "94a243ad7861f48a629a3e1bf5d46b0cafbe0ebd8f7aed8342488a66b34af244",
+      "builtAt": "2026-12-17T15:35:01.425Z"
     },
     {
       "id": "release-x86_64-noocr",
@@ -32,9 +32,9 @@
       "placeholderAppName": "AutoLuaTemplate",
       "placeholderProjectName": "autolua_template",
       "launcherIconEntry": "res/F4.png",
-      "bytes": 4349454,
-      "sha256": "2beeaacddd0ea1ec67111639c3a04bc0a345d08039e64387c1385e4dc56201af",
-      "builtAt": "2026-12-17T14:01:00.901Z"
+      "bytes": 4356318,
+      "sha256": "458ae00064be908eaa17f82615775580804f3e1ab4c9ee7090daadf03b4240e9",
+      "builtAt": "2026-12-17T15:41:14.581Z"
     }
   ]
 }
