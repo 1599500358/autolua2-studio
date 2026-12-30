@@ -7,12 +7,13 @@ import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
 import { Disposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { localize, localize2 } from '../../../../nls.js';
 import {
+	ConfigurationScope,
 	Extensions as ConfigurationExtensions,
 	IConfigurationRegistry,
 } from '../../../../platform/configuration/common/configurationRegistry.js';
 import { SyncDescriptor } from '../../../../platform/instantiation/common/descriptors.js';
 import { Registry } from '../../../../platform/registry/common/platform.js';
-import { DEFAULT_EXCLUDE_PATTERNS } from '../../../../platform/autolua2/common/autolua2.js';
+import { DEFAULT_DEBUG_PORT, DEFAULT_DEBUG_TOKEN, DEFAULT_EXCLUDE_PATTERNS } from '../../../../platform/autolua2/common/autolua2.js';
 import { formatAleState } from '../../../../platform/autolua2/common/autolua2TypesModel.js';
 import { EditorPaneDescriptor, IEditorPaneRegistry } from '../../../browser/editor.js';
 import { IWorkbenchContribution, WorkbenchPhase, registerWorkbenchContribution2 } from '../../../common/contributions.js';
@@ -60,32 +61,42 @@ configRegistry.registerConfiguration({
 	properties: {
 		'autolua2.defaultPort': {
 			type: 'integer',
-			default: 8176,
+			default: DEFAULT_DEBUG_PORT,
 			description: localize('autolua2.defaultPort', "AutoLua2 调试服务默认端口（与 App Constants.DEBUG_PORT 一致）"),
 		},
 		'autolua2.defaultToken': {
 			type: 'string',
-			default: 'AutoLuaByLiZhi',
+			default: DEFAULT_DEBUG_TOKEN,
 			description: localize('autolua2.defaultToken', "AutoLua2 调试服务默认认证令牌"),
 		},
+		// Executable / build-tool paths: machine scope + restricted so that a workspace
+		// `.vscode/settings.json` can never point Studio at an arbitrary executable.
 		'autolua2.adbPath': {
 			type: 'string',
 			default: '',
+			scope: ConfigurationScope.MACHINE,
+			restricted: true,
 			description: localize('autolua2.adbPath', "adb 可执行文件路径（留空则自动从 PATH / ANDROID_HOME 检测）"),
 		},
 		'autolua2.engineRepoPath': {
 			type: 'string',
 			default: '',
+			scope: ConfigurationScope.MACHINE,
+			restricted: true,
 			description: localize('autolua2.engineRepoPath', "autolua2 安卓源码仓库路径（用于一键打包独立 APK，留空自动检测）"),
 		},
 		'autolua2.agentApkPath': {
 			type: 'string',
 			default: '',
+			scope: ConfigurationScope.MACHINE,
+			restricted: true,
 			description: localize('autolua2.agentApkPath', "AutoLua2 Agent 联调版 APK 路径（连接未安装设备时自动安装；留空则自动从 engineRepoPath/app/build/outputs/apk/agent/ 查找）"),
 		},
 		'autolua2.fullApkPath': {
 			type: 'string',
 			default: '',
+			scope: ConfigurationScope.MACHINE,
+			restricted: true,
 			deprecationMessage: localize('autolua2.fullApkPath.deprecated', "已更名为 autolua2.agentApkPath，请迁移配置。"),
 			description: localize('autolua2.fullApkPath', "兼容旧配置：等价于 autolua2.agentApkPath"),
 		},

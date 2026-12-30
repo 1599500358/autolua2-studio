@@ -12,6 +12,16 @@ export interface DiscoveredDevice {
   host: string;
   port: number;
   discoveredAt: number;
+  /**
+   * Always true: the UDP discovery handshake is unauthenticated, so any LAN host can claim to be
+   * an AutoLua2 device. Callers must treat the host as untrusted until the user confirms it.
+   */
+  unverified: true;
+}
+
+function isPlausibleIPv4(addr: string): boolean {
+  const parts = addr.split('.');
+  return parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255);
 }
 
 function ipToInt(ip: string): number {
@@ -76,11 +86,12 @@ export function discoverLanDevices(
 
     socket.on('message', (msg, rinfo) => {
       const text = msg.toString('utf8');
-      if (text === DISCOVERY_RESPONSE && rinfo.address) {
+      if (text === DISCOVERY_RESPONSE && rinfo.address && isPlausibleIPv4(rinfo.address) && found.size < 256) {
         found.set(rinfo.address, {
           host: rinfo.address,
           port,
           discoveredAt: Date.now(),
+          unverified: true,
         });
       }
     });

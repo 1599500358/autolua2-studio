@@ -4,8 +4,9 @@
  *--------------------------------------------------------------------------------------------*/
 
 import './media/autoLua2.css';
-import { $, Dimension, append, clearNode } from '../../../../base/browser/dom.js';
+import { $, Dimension, addDisposableListener, append, getWindow, scheduleAtNextAnimationFrame } from '../../../../base/browser/dom.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
+import { MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { IClipboardService } from '../../../../platform/clipboard/common/clipboardService.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IFileDialogService } from '../../../../platform/dialogs/common/dialogs.js';
@@ -21,6 +22,7 @@ import {
 	IAutoLua2BuildSigning,
 	IAutoLua2TemplateInfo,
 	resolveProjectPackageId,
+	tryResolveProjectPackageId,
 } from '../../../../platform/autolua2/common/autolua2.js';
 import {
 	AutoLuaFloatConfig,
@@ -33,10 +35,13 @@ import { IEditorOpenContext } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { IEditorGroup } from '../../../services/editor/common/editorGroupsService.js';
 import { IAutoLua2WorkbenchService, joinFsPath, toFileUri } from './autoLua2Service.js';
+import { createAl2Button, errorMessage, fillSelectOptions } from './autoLua2DomHelpers.js';
 import { BuildEditorInput, IBuildEditorOpenRequest } from './buildEditorInput.js';
 
 const ALL_ABIS = ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86'] as const;
 const MAX_LOG_LINES = 2500;
+/** Lines allowed above MAX_LOG_LINES before the log DOM is rebuilt (amortises trimming). */
+const LOG_TRIM_SLACK = 500;
 
 function inferImageMime(filePath: string): string {
 	const lower = filePath.toLowerCase();
@@ -125,6 +130,16 @@ export class BuildEditorPane extends EditorPane {
 	private lastApkPath: string | undefined;
 	private lastBuiltAppId: string | undefined;
 	private logLines: string[] = [];
+	private pendingLog: string[] = [];
+	/** Number of log lines currently rendered in `logPre` (0 when empty). */
+	private logRenderedLines = 0;
+	/** True while `logPre` shows the placeholder text instead of log lines. */
+	private logNeedsFullRender = true;
+	private readonly logFlush = this._register(new MutableDisposable());
+	/** Bumped on each project load / signing-profile change so stale async results are ignored. */
+	private signingLoadGen = 0;
+	private repoHintGen = 0;
+	private readonly thumbGen = new WeakMap<HTMLImageElement, number>();
 
 	constructor(
 		group: IEditorGroup,
@@ -150,22 +165,22 @@ export class BuildEditorPane extends EditorPane {
 		append(titleWrap, $('span.codicon.codicon-package'));
 		append(titleWrap, $('span.al2-build-title')).textContent = '独立 APK 打包';
 		this.projectSelect = append(titleWrap, $('select.al2-inp.al2-build-proj-sel')) as HTMLSelectElement;
-		this.projectSelect.addEventListener('change', () => {
+		this._register(addDisposableListener(this.projectSelect, 'change', () => {
 			const proj = this.service.getProjects().find(p => p.rootPath === this.projectSelect.value);
 			if (proj) {
 				this.loadProjectIntoForm(proj);
 			}
-		});
+		}));
 		const btnReload = append(titleWrap, $('button.al2-btn.icon', { title: '重新读取 package.json' })) as HTMLButtonElement;
 		append(btnReload, $('span.codicon.codicon-refresh'));
-		btnReload.addEventListener('click', () => {
-			void this.service.refreshProjects().then(() => {
+		this._register(addDisposableListener(btnReload, 'click', () => {
+			this.service.refreshProjects().then(() => {
 				if (this.currentProject) {
 					const fresh = this.service.getProjects().find(p => p.rootPath.toLowerCase() === this.currentProject!.rootPath.toLowerCase());
 					if (fresh) { this.loadProjectIntoForm(fresh); }
 				}
-			});
-		});
+			}, err => this.notificationService.error(`刷新项目失败: ${errorMessage(err)}`));
+		}));
 
 		const metaWrap = append(header, $('.al2-build-meta-wrap'));
 		this.repoHint = append(metaWrap, $('span.al2-build-hint'));
@@ -186,25 +201,24 @@ export class BuildEditorPane extends EditorPane {
 		const actions = append(this.shell, $('.al2-build-actions'));
 		this.btnSave = this.mkBtn(actions, '保存 package.json', 'save', () => void this.savePackageJson(true));
 		this.btnBuild = this.mkBtn(actions, '开始构建 APK', 'play', () => void this.startBuild(), '.primary');
-		this.btnCancel = this.mkBtn(actions, '取消构建', 'debug-stop', () => void this.service.backend.cancelGradleBuild(), '.danger');
+		this.btnCancel = this.mkBtn(actions, '取消构建', 'debug-stop', () => {
+			this.service.backend.cancelGradleBuild().catch(err => this.notificationService.error(`取消构建失败: ${errorMessage(err)}`));
+		}, '.danger');
 		this.btnReveal = this.mkBtn(actions, '定位产物', 'folder-opened', () => this.revealApk());
 		this.btnInstall = this.mkBtn(actions, '安装到设备', 'device-mobile', () => void this.installBuiltApk(false));
 		const spacer = append(actions, $('span.al2-flex1'));
 		void spacer;
 		this.mkBtn(actions, '复制日志', 'copy', () => {
-			void this.clipboardService.writeText(this.logLines.join('\n')).then(() => {
+			this.clipboardService.writeText(this.logLines.join('\n')).then(() => {
 				this.notificationService.status('已复制构建日志', { hideAfter: 2000 });
-			});
+			}, err => this.notificationService.error(`复制日志失败: ${errorMessage(err)}`));
 		});
-		this.mkBtn(actions, '清空日志', 'clear-all', () => {
-			this.logLines = [];
-			this.logPre.textContent = '';
-		});
+		this.mkBtn(actions, '清空日志', 'clear-all', () => this.resetLog(''));
 
 		// Log area
 		const logWrap = append(this.shell, $('.al2-build-log-wrap'));
 		this.logPre = append(logWrap, $('pre.al2-build-log')) as HTMLPreElement;
-		this.logPre.textContent = '配置上方参数后点击「开始构建 APK」，构建输出将在此实时显示。';
+		this.resetLog('配置上方参数后点击「开始构建 APK」，构建输出将在此实时显示。');
 
 		this._register(this.service.onDidChangeProjects(() => this.syncProjects(false)));
 		this._register(this.service.onDidBuildEditorRequest(req => this.applyRequest(req)));
@@ -212,20 +226,16 @@ export class BuildEditorPane extends EditorPane {
 
 		this.syncProjects(true);
 		void this.refreshRepoHint();
-		void this.service.backend.isBuildRunning().then(running => {
+		this.service.backend.isBuildRunning().then(running => {
 			this.building = running;
 			this.updateButtons();
 			if (running) { this.setStatus('构建中...', 'running'); }
-		});
+		}, () => { /* backend unavailable: keep idle state */ });
 		this.updateButtons();
 	}
 
 	private mkBtn(parent: HTMLElement, label: string, icon: string, onClick: () => void, cls = ''): HTMLButtonElement {
-		const btn = append(parent, $('button.al2-btn' + cls)) as HTMLButtonElement;
-		append(btn, $(`span.codicon.codicon-${icon}`));
-		append(btn, $('span')).textContent = label;
-		btn.addEventListener('click', onClick);
-		return btn;
+		return createAl2Button(parent, this._store, label, onClick, { icon, cls });
 	}
 
 	private mkCard(parent: HTMLElement, title: string, extraCls = ''): HTMLElement {
@@ -247,14 +257,14 @@ export class BuildEditorPane extends EditorPane {
 		const idField = this.mkField(card, '包名 (android.applicationId)');
 		const idRow = append(idField, $('.al2-row'));
 		this.appIdInput = append(idRow, $('input.al2-inp.al2-flex1', { type: 'text', placeholder: 'com.example.myapp' })) as HTMLInputElement;
-		this.appIdInput.addEventListener('input', () => this.validateAppIdUi());
+		this._register(addDisposableListener(this.appIdInput, 'input', () => this.validateAppIdUi()));
 		const btnRand = append(idRow, $('button.al2-btn.xs', { title: '生成随机合规包名' })) as HTMLButtonElement;
 		btnRand.textContent = '随机';
-		btnRand.addEventListener('click', () => {
+		this._register(addDisposableListener(btnRand, 'click', () => {
 			const rand = Math.random().toString(36).replace(/[^a-z0-9]/g, '').slice(0, 6) || 'app123';
 			this.appIdInput.value = `com.autolua.app_${rand}`;
 			this.validateAppIdUi();
-		});
+		}));
 		this.appIdStatus = append(idField, $('span.al2-build-field-hint'));
 
 		const verRow = append(card, $('.al2-build-two-col'));
@@ -283,18 +293,18 @@ export class BuildEditorPane extends EditorPane {
 		const row = append(field, $('.al2-row.al2-build-asset-row'));
 		const preview = append(row, $('img.al2-build-thumb.empty', { alt: '' })) as HTMLImageElement;
 		const input = append(row, $('input.al2-inp.al2-flex1', { type: 'text', placeholder: '相对路径如 res/brand/icon.png' })) as HTMLInputElement;
-		input.addEventListener('change', () => void this.updateThumb(input.value, preview));
+		this._register(addDisposableListener(input, 'change', () => void this.updateThumb(input.value, preview)));
 		const btnPick = append(row, $('button.al2-btn.xs')) as HTMLButtonElement;
 		btnPick.textContent = '选择';
-		btnPick.addEventListener('click', () => {
-			void this.pickImageInto(input, preview);
-		});
+		this._register(addDisposableListener(btnPick, 'click', () => {
+			this.pickImageInto(input, preview).catch(err => this.notificationService.error(`选择图片失败: ${errorMessage(err)}`));
+		}));
 		const btnClear = append(row, $('button.al2-btn.icon', { title: '清除' })) as HTMLButtonElement;
 		append(btnClear, $('span.codicon.codicon-close'));
-		btnClear.addEventListener('click', () => {
+		this._register(addDisposableListener(btnClear, 'click', () => {
 			input.value = '';
 			void this.updateThumb('', preview);
-		});
+		}));
 		return { input, preview };
 	}
 
@@ -346,7 +356,7 @@ export class BuildEditorPane extends EditorPane {
 		for (const abi of ALL_ABIS) {
 			const lbl = append(abiRow, $('label.al2-build-check'));
 			const cb = append(lbl, $('input', { type: 'checkbox' })) as HTMLInputElement;
-			cb.addEventListener('change', () => this.updateSizeBadge());
+			this._register(addDisposableListener(cb, 'change', () => this.updateSizeBadge()));
 			append(lbl, $('span')).textContent = abi;
 			this.abiChecks.set(abi, cb);
 		}
@@ -365,14 +375,14 @@ export class BuildEditorPane extends EditorPane {
 		this.buildTypeSelect = append(this.mkField(selRow, '构建类型'), $('select.al2-inp')) as HTMLSelectElement;
 		append(this.buildTypeSelect, $('option', { value: 'debug' })).textContent = 'Debug（调试签名，支持 ADB 热推）';
 		append(this.buildTypeSelect, $('option', { value: 'release' })).textContent = 'Release（R8 混淆裁剪，私有存储）';
-		this.buildTypeSelect.addEventListener('change', () => this.updateSizeBadge());
+		this._register(addDisposableListener(this.buildTypeSelect, 'change', () => this.updateSizeBadge()));
 
 		const modeRow = append(card, $('.al2-build-two-col'));
 		this.buildModeSelect = append(this.mkField(modeRow, '打包引擎'), $('select.al2-inp')) as HTMLSelectElement;
 		append(this.buildModeSelect, $('option', { value: 'auto' })).textContent = '自动（优先模板极速打包 2–5s，无需 SDK）';
 		append(this.buildModeSelect, $('option', { value: 'template' })).textContent = '仅模板 APK 重打包（无需 Gradle / SDK）';
 		append(this.buildModeSelect, $('option', { value: 'gradle' })).textContent = 'Gradle 源码全量构建（高级回退）';
-		this.buildModeSelect.addEventListener('change', () => this.updateSizeBadge());
+		this._register(addDisposableListener(this.buildModeSelect, 'change', () => this.updateSizeBadge()));
 
 		const protectField = this.mkField(modeRow, '源码保护（仅作用于 src/**/*.lua）');
 		const protectRow = append(protectField, $('.al2-build-checks'));
@@ -381,26 +391,34 @@ export class BuildEditorPane extends EditorPane {
 		append(bcLbl, $('span')).textContent = '去符号字节码 (luac -s)';
 		const encLbl = append(protectRow, $('label.al2-build-check'));
 		this.encryptCheck = append(encLbl, $('input', { type: 'checkbox' })) as HTMLInputElement;
-		append(encLbl, $('span')).textContent = '内存加密 (AL2E/ChaCha20)';
+		append(encLbl, $('span')).textContent = '脚本混淆 (AL2E/ChaCha20)';
 
 		this.templateHint = append(card, $('span.al2-build-field-hint'));
 
 		const signRow1 = append(card, $('.al2-build-two-col'));
 		this.keystoreProfileInput = append(this.mkField(signRow1, '签名配置名（写入 package.json，不含密钥）'), $('input.al2-inp', { type: 'text', placeholder: 'default（留空使用内置 v1+v2 调试签名）' })) as HTMLInputElement;
-		this.keystoreProfileInput.addEventListener('change', () => void this.loadSigningSecret(this.keystoreProfileInput.value));
+		this._register(addDisposableListener(this.keystoreProfileInput, 'change', () => void this.loadSigningSecret(this.keystoreProfileInput.value)));
 		const ksField = this.mkField(signRow1, 'Keystore 路径（仅存本机 SecretStorage）');
 		const ksRow = append(ksField, $('.al2-row'));
 		this.keystorePathInput = append(ksRow, $('input.al2-inp.al2-flex1', { type: 'text', placeholder: '可选 .jks / .keystore / .p12' })) as HTMLInputElement;
 		const btnPickKs = append(ksRow, $('button.al2-btn.xs')) as HTMLButtonElement;
 		btnPickKs.textContent = '选择';
-		btnPickKs.addEventListener('click', () => {
-			void this.fileDialogService.showOpenDialog({
-				filters: [{ name: 'Keystore', extensions: ['jks', 'keystore', 'p12', 'pfx'] }],
-				openLabel: '选择签名文件',
-			}).then(res => {
-				if (res?.[0]) { this.keystorePathInput.value = res[0].fsPath; }
-			});
-		});
+		this._register(addDisposableListener(btnPickKs, 'click', () => {
+			void (async () => {
+				try {
+					const res = await this.fileDialogService.showOpenDialog({
+						filters: [{ name: 'Keystore', extensions: ['jks', 'keystore', 'p12', 'pfx'] }],
+						openLabel: '选择签名文件',
+					});
+					if (res?.[0]) {
+						await this.service.allowUserSelectedPaths([res[0].fsPath]);
+						this.keystorePathInput.value = res[0].fsPath;
+					}
+				} catch (err) {
+					this.notificationService.error(`选择签名文件失败: ${errorMessage(err)}`);
+				}
+			})();
+		}));
 
 		const signRow2 = append(card, $('.al2-build-two-col'));
 		this.keystoreAliasInput = append(this.mkField(signRow2, 'Key Alias（仅存本机）'), $('input.al2-inp', { type: 'text', placeholder: 'key0' })) as HTMLInputElement;
@@ -411,8 +429,8 @@ export class BuildEditorPane extends EditorPane {
 		const flagsRow = append(card, $('.al2-build-checks'));
 		const ocrLbl = append(flagsRow, $('label.al2-build-check'));
 		this.includeOcrCheck = append(ocrLbl, $('input', { type: 'checkbox' })) as HTMLInputElement;
-		this.includeOcrCheck.addEventListener('change', () => this.updateSizeBadge());
-		append(ocrLbl, $('span')).textContent = '内置 ML Kit 中文 OCR 模型';
+		this._register(addDisposableListener(this.includeOcrCheck, 'change', () => this.updateSizeBadge()));
+		append(ocrLbl, $('span')).textContent = '内置 MNN PP-OCRv6-tiny 中文 OCR 模型';
 		this.sizeBadge = append(flagsRow, $('span.al2-build-size-badge'));
 
 		const offLbl = append(flagsRow, $('label.al2-build-check'));
@@ -430,11 +448,15 @@ export class BuildEditorPane extends EditorPane {
 	}
 
 	private async refreshRepoHint(): Promise<void> {
+		const gen = ++this.repoHintGen;
 		const [repo, templates, hasLuac] = await Promise.all([
-			this.service.backend.resolveEngineRepoPath(this.currentProject?.rootPath),
+			this.service.backend.resolveEngineRepoPath(this.currentProject?.rootPath).catch(() => undefined),
 			this.service.backend.listStandaloneTemplates().catch(() => [] as IAutoLua2TemplateInfo[]),
 			this.service.backend.hasLuacBinary().catch(() => false),
 		]);
+		if (gen !== this.repoHintGen) {
+			return; // a newer refresh (project switch) superseded this one
+		}
 		this.availableTemplates = templates;
 		this.hasLuac = hasLuac;
 		const tplSummary = templates.length > 0 ? ` · 已检测到 ${templates.length} 个模板 APK` : '';
@@ -445,25 +467,33 @@ export class BuildEditorPane extends EditorPane {
 		this.updateSizeBadge();
 	}
 
+	private clearSigningFields(): void {
+		this.keystorePathInput.value = '';
+		this.keystoreAliasInput.value = '';
+		this.keystorePassInput.value = '';
+		this.keyPassInput.value = '';
+	}
+
 	private async loadSigningSecret(profileName: string): Promise<void> {
+		const gen = ++this.signingLoadGen;
+		// Always clear first: never let the previous project's/profile's credentials leak into (and be saved under) a new profile.
+		this.clearSigningFields();
 		const prof = profileName.trim();
 		if (!prof) {
-			this.keystorePathInput.value = '';
-			this.keystoreAliasInput.value = '';
-			this.keystorePassInput.value = '';
-			this.keyPassInput.value = '';
 			return;
 		}
 		try {
 			const raw = await this.secretStorageService.get(`autolua2.signing.${prof}`);
-			if (!raw) { return; }
+			if (gen !== this.signingLoadGen || !raw) { return; }
 			const parsed = JSON.parse(raw) as IAutoLua2BuildSigning;
 			this.keystorePathInput.value = parsed.keystorePath ?? '';
 			this.keystoreAliasInput.value = parsed.keyAlias ?? '';
 			this.keystorePassInput.value = parsed.keystorePassword ?? '';
 			this.keyPassInput.value = parsed.keyPassword ?? '';
-		} catch {
-			// ignore
+		} catch (err) {
+			if (gen === this.signingLoadGen) {
+				this.service.logWarn(`读取签名配置「${prof}」失败: ${errorMessage(err)}`);
+			}
 		}
 	}
 
@@ -485,14 +515,9 @@ export class BuildEditorPane extends EditorPane {
 	private syncProjects(forceLoad: boolean): void {
 		const projects = this.service.getProjects();
 		const prevRoot = this.currentProject?.rootPath;
-		clearNode(this.projectSelect);
-		for (const p of projects) {
-			const opt = append(this.projectSelect, $('option', { value: p.rootPath })) as HTMLOptionElement;
-			opt.textContent = `${p.name} (v${p.version})`;
-		}
+		fillSelectOptions(this.projectSelect, projects.map(p => ({ value: p.rootPath, label: `${p.name} (v${p.version})` })), undefined, '无可用项目');
 		if (projects.length === 0) {
 			this.currentProject = undefined;
-			append(this.projectSelect, $('option', { value: '' })).textContent = '无可用项目';
 			this.updateButtons();
 			return;
 		}
@@ -513,7 +538,7 @@ export class BuildEditorPane extends EditorPane {
 		const fl = pkg.float ?? {};
 
 		this.appNameInput.value = android.appName ?? proj.name;
-		this.appIdInput.value = resolveProjectPackageId(pkg);
+		this.appIdInput.value = android.applicationId?.trim() || tryResolveProjectPackageId(pkg) || '';
 		this.validateAppIdUi();
 		this.versionNameInput.value = pkg.version ?? '1.0.0';
 		this.versionCodeInput.value = String(android.versionCode ?? 1);
@@ -573,8 +598,8 @@ export class BuildEditorPane extends EditorPane {
 		const baseLow = isRelease ? 4 : 10;
 		const baseHigh = isRelease ? 6 : 14;
 		const extraAbi = (abiCount - 1) * (isRelease ? 2 : 5);
-		const ocrLow = ocr ? 7 : 0;
-		const ocrHigh = ocr ? 10 : 0;
+		const ocrLow = ocr ? 4 : 0;
+		const ocrHigh = ocr ? 5 : 0;
 		this.sizeBadge.textContent = `预计 ~${baseLow + extraAbi + ocrLow}–${baseHigh + extraAbi + ocrHigh} MB${ocr ? ' (含 OCR)' : ''}`;
 		if (this.templateHint) {
 			const variant = isRelease ? 'release' : 'debug';
@@ -584,7 +609,7 @@ export class BuildEditorPane extends EditorPane {
 				const ta = [...(t.abis.length > 0 ? t.abis : [t.abi])].sort();
 				return ta.length === reqAbis.length && ta.every((a, i) => a === reqAbis[i]);
 			});
-			const luacNote = this.hasLuac ? 'luac 5.4 已就绪' : '未检测到 luac 5.4（仅启用 AL2E 加密，跳过字节码）';
+			const luacNote = this.hasLuac ? 'luac 5.4 已就绪' : '未检测到 luac 5.4（仅启用 AL2E 混淆，跳过字节码）';
 			if (match) {
 				this.templateHint.textContent = `✓ 已命中预置模板 ${match.id} (${(match.bytes / 1024 / 1024).toFixed(2)} MB)，支持免 SDK 秒级出包 · ${luacNote}`;
 				this.templateHint.classList.add('ok');
@@ -616,23 +641,29 @@ export class BuildEditorPane extends EditorPane {
 		});
 		if (!picked?.[0]) { return; }
 		const chosen = picked[0].fsPath;
+		await this.service.allowUserSelectedPaths([chosen]);
 		input.value = this.currentProject ? toRelativeIfInside(this.currentProject.rootPath, chosen) : chosen;
 		await this.updateThumb(input.value, preview);
 	}
 
 	private async updateThumb(spec: string, img: HTMLImageElement): Promise<void> {
+		const gen = (this.thumbGen.get(img) ?? 0) + 1;
+		this.thumbGen.set(img, gen);
 		const trimmed = spec.trim();
-		if (!trimmed || !this.currentProject) {
+		const project = this.currentProject;
+		if (!trimmed || !project) {
 			img.removeAttribute('src');
 			img.classList.add('empty');
 			return;
 		}
-		const full = isAbsoluteFsPath(trimmed) ? trimmed : joinFsPath(this.currentProject.rootPath, trimmed);
+		const full = isAbsoluteFsPath(trimmed) ? trimmed : joinFsPath(project.rootPath, trimmed);
 		try {
 			const b64 = await this.service.backend.readFileBase64(full);
+			if (this.thumbGen.get(img) !== gen) { return; } // superseded by a newer request
 			img.src = `data:${inferImageMime(full)};base64,${b64}`;
 			img.classList.remove('empty');
 		} catch {
+			if (this.thumbGen.get(img) !== gen) { return; }
 			img.removeAttribute('src');
 			img.classList.add('empty');
 		}
@@ -698,39 +729,53 @@ export class BuildEditorPane extends EditorPane {
 	}
 
 	private async savePackageJson(notify: boolean): Promise<AutoLuaPackageJson | undefined> {
-		if (!this.currentProject) { return undefined; }
+		const project = this.currentProject;
+		if (!project) { return undefined; }
 		if (!this.validateAppIdUi()) {
 			this.notificationService.error('请先修正 android.applicationId 包名格式。');
 			return undefined;
 		}
-		const updated = this.buildUpdatedPackageJson();
-		await this.service.backend.updatePackageJson(this.currentProject.rootPath, updated);
-		await this.service.refreshProjects();
-		const fresh = this.service.getProjects().find(p => p.rootPath.toLowerCase() === this.currentProject!.rootPath.toLowerCase());
-		if (fresh) { this.currentProject = fresh; }
-		if (notify) {
-			this.notificationService.info(`已保存 ${this.currentProject.name} 的 package.json`);
+		try {
+			const updated = this.buildUpdatedPackageJson();
+			await this.service.backend.updatePackageJson(project.rootPath, updated);
+			await this.service.refreshProjects();
+			const fresh = this.service.getProjects().find(p => p.rootPath.toLowerCase() === project.rootPath.toLowerCase());
+			if (fresh && this.currentProject?.rootPath.toLowerCase() === project.rootPath.toLowerCase()) {
+				this.currentProject = fresh;
+			}
+			if (notify) {
+				this.notificationService.info(`已保存 ${fresh?.name ?? project.name} 的 package.json`);
+			}
+			return updated;
+		} catch (err) {
+			const msg = errorMessage(err);
+			this.service.logError(`保存 package.json 失败 [${project.name}]`, err);
+			this.notificationService.error(`保存 package.json 失败: ${msg}`);
+			return undefined;
 		}
-		return updated;
 	}
 
 	private async startBuild(): Promise<void> {
 		if (this.building || !this.currentProject) { return; }
-		const saved = await this.savePackageJson(false);
-		if (!saved) { return; }
-
-		this.lastApkPath = undefined;
-		this.lastBuiltAppId = saved.android?.applicationId;
-		this.logLines = [];
-		this.logPre.textContent = '';
+		const project = this.currentProject;
+		// Lock the UI immediately so a double click cannot start two builds while we await below.
 		this.building = true;
-		this.setStatus('构建中...', 'running');
 		this.updateButtons();
-
-		const signing = await this.saveSigningSecret(this.keystoreProfileInput.value);
+		let started = false;
 		try {
+			await this.service.assertWorkspaceTrusted('打包独立 APK');
+			const saved = await this.savePackageJson(false);
+			if (!saved) { return; }
+
+			this.lastApkPath = undefined;
+			this.lastBuiltAppId = saved.android?.applicationId;
+			this.resetLog('');
+			this.setStatus('构建中...', 'running');
+			this.updateButtons();
+
+			const signing = await this.saveSigningSecret(this.keystoreProfileInput.value);
 			await this.service.backend.startGradleBuild({
-				projectRoot: this.currentProject.rootPath,
+				projectRoot: project.rootPath,
 				mode: this.buildModeSelect.value as 'auto' | 'template' | 'gradle',
 				release: this.buildTypeSelect.value === 'release',
 				offline: this.offlineCheck.checked,
@@ -749,22 +794,62 @@ export class BuildEditorPane extends EditorPane {
 				encrypt: saved.build?.encrypt,
 				signing,
 			});
+			started = true;
 		} catch (err) {
-			this.building = false;
-			const msg = err instanceof Error ? err.message : String(err);
+			const msg = errorMessage(err);
 			this.appendLog(`[ERROR] ${msg}`);
 			this.setStatus('构建失败', 'error');
-			this.updateButtons();
 			this.notificationService.error(`启动构建失败: ${msg}`);
+		} finally {
+			if (!started) {
+				this.building = false;
+				this.updateButtons();
+			}
 		}
 	}
 
+	/** Clears the log; `placeholder` (if non-empty) is shown until the first log line arrives. */
+	private resetLog(placeholder: string): void {
+		this.logLines = [];
+		this.pendingLog = [];
+		this.logFlush.clear();
+		this.logPre.textContent = placeholder;
+		this.logRenderedLines = 0;
+		this.logNeedsFullRender = placeholder.length > 0;
+	}
+
+	/** Queues a log line; DOM updates are batched once per animation frame. */
 	private appendLog(line: string): void {
 		this.logLines.push(line);
-		if (this.logLines.length > MAX_LOG_LINES) {
-			this.logLines = this.logLines.slice(this.logLines.length - MAX_LOG_LINES);
+		this.pendingLog.push(line);
+		if (!this.logFlush.value) {
+			this.logFlush.value = scheduleAtNextAnimationFrame(getWindow(this.logPre), () => {
+				this.logFlush.clear();
+				this.flushLog();
+			});
 		}
-		this.logPre.textContent = this.logLines.join('\n');
+	}
+
+	private flushLog(): void {
+		const pending = this.pendingLog;
+		this.pendingLog = [];
+		if (pending.length === 0) {
+			return;
+		}
+		if (this.logNeedsFullRender || this.logLines.length > MAX_LOG_LINES + LOG_TRIM_SLACK) {
+			// Rare path: replace placeholder / trim old lines with a single rebuild.
+			if (this.logLines.length > MAX_LOG_LINES) {
+				this.logLines = this.logLines.slice(this.logLines.length - MAX_LOG_LINES);
+			}
+			this.logPre.textContent = this.logLines.join('\n');
+			this.logRenderedLines = this.logLines.length;
+			this.logNeedsFullRender = false;
+		} else {
+			// Hot path: append one text node per frame (no re-serialisation of the whole log).
+			const prefix = this.logRenderedLines > 0 ? '\n' : '';
+			this.logPre.appendChild(this.logPre.ownerDocument.createTextNode(prefix + pending.join('\n')));
+			this.logRenderedLines += pending.length;
+		}
 		this.logPre.scrollTop = this.logPre.scrollHeight;
 	}
 
@@ -816,6 +901,7 @@ export class BuildEditorPane extends EditorPane {
 			return;
 		}
 		try {
+			await this.service.assertWorkspaceTrusted('安装构建产物 APK');
 			this.appendLog(`正在安装到 ${dev.name}: ${this.lastApkPath}...`);
 			const out = await this.service.backend.installApk(dev.adbSerial, this.lastApkPath);
 			this.appendLog(`安装完成: ${out}`);
@@ -872,5 +958,11 @@ export class BuildEditorPane extends EditorPane {
 
 	override focus(): void {
 		this.shell?.focus();
+	}
+
+	override dispose(): void {
+		this.signingLoadGen++;
+		this.repoHintGen++;
+		super.dispose();
 	}
 }

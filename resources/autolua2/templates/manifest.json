@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-17T15:41:14.581Z",
+  "updatedAt": "2026-12-30T12:35:00.022Z",
   "templates": [
     {
       "id": "release-arm64-v8a-noocr",
@@ -15,9 +15,26 @@
       "placeholderAppName": "AutoLuaTemplate",
       "placeholderProjectName": "autolua_template",
       "launcherIconEntry": "res/F4.png",
-      "bytes": 4265011,
-      "sha256": "94a243ad7861f48a629a3e1bf5d46b0cafbe0ebd8f7aed8342488a66b34af244",
-      "builtAt": "2026-12-17T15:35:01.425Z"
+      "bytes": 4271231,
+      "sha256": "b12192df0e0551f10988f39d00dfcd59ecc0ad5e0b35d1a458616d027e9c141c",
+      "builtAt": "2026-12-30T12:15:56.864Z"
+    },
+    {
+      "id": "release-arm64-v8a-ocr",
+      "file": "standalone-release-arm64-v8a-ocr.apk",
+      "abi": "arm64-v8a",
+      "abis": [
+        "arm64-v8a"
+      ],
+      "includeOcr": true,
+      "variant": "release",
+      "placeholderPackage": "com.autolua.template.standalone",
+      "placeholderAppName": "AutoLuaTemplate",
+      "placeholderProjectName": "autolua_template",
+      "launcherIconEntry": "res/F4.png",
+      "bytes": 8333841,
+      "sha256": "74cbc17b6e6f7a4cc2206ec17b66a050b6500e3cc4157fe424fa38d079c5888a",
+      "builtAt": "2026-12-30T12:22:06.105Z"
     },
     {
       "id": "release-x86_64-noocr",
@@ -32,9 +49,26 @@
       "placeholderAppName": "AutoLuaTemplate",
       "placeholderProjectName": "autolua_template",
       "launcherIconEntry": "res/F4.png",
-      "bytes": 4356318,
-      "sha256": "458ae00064be908eaa17f82615775580804f3e1ab4c9ee7090daadf03b4240e9",
-      "builtAt": "2026-12-17T15:41:14.581Z"
+      "bytes": 4362538,
+      "sha256": "536b81cfd74b8a9e55a4153a67a041d94952513bc2b460e8091e747046f1de4e",
+      "builtAt": "2026-12-30T12:28:06.934Z"
+    },
+    {
+      "id": "release-x86_64-ocr",
+      "file": "standalone-release-x86_64-ocr.apk",
+      "abi": "x86_64",
+      "abis": [
+        "x86_64"
+      ],
+      "includeOcr": true,
+      "variant": "release",
+      "placeholderPackage": "com.autolua.template.standalone",
+      "placeholderAppName": "AutoLuaTemplate",
+      "placeholderProjectName": "autolua_template",
+      "launcherIconEntry": "res/F4.png",
+      "bytes": 8674142,
+      "sha256": "4848034da8851a1588df53117af2a095ad05503e25ffe8eb133e065534cd94f9",
+      "builtAt": "2026-12-30T12:35:00.020Z"
     }
   ]
 }

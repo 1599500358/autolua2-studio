@@ -148,6 +148,11 @@ export interface ManagedDevice {
   forwardedLocalPort?: number;
   lastError?: string;
   discoveredAt?: number;
+  /**
+   * True for devices found via the unauthenticated UDP LAN broadcast: any host on the network
+   * can answer the discovery probe, so the UI should warn before connecting / sending the token.
+   */
+  unverified?: boolean;
 }
 
 export interface LogEntry {

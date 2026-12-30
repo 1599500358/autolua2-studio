@@ -44,6 +44,7 @@ import {
   encodeScreenShotRequest,
   encodeWorkerGetResourceResponse,
 } from './proto.js';
+import { isPathInside } from './shellUtil.js';
 
 export class AuthError extends Error {
   constructor(public readonly code: number, message: string) {
@@ -70,20 +71,74 @@ export interface ProjectFileResolver {
   getProjectRoot(): string | undefined;
 }
 
-function safeJoinInside(baseDir: string, relPath: string): string | undefined {
-  const cleaned = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-  const resolvedBase = path.resolve(baseDir);
-  const target = path.resolve(resolvedBase, cleaned);
-  if (target === resolvedBase || target.startsWith(resolvedBase + path.sep)) {
-    return target;
+/**
+ * Top-level project directories a (possibly untrusted) debug peer may read from. The device
+ * protocol only ever needs script code (src/), MLN UI code (ui/) and resources (res/).
+ */
+const SERVABLE_TOP_DIRS: readonly string[] = ['src', 'ui', 'res'];
+/** Path segments that are never served, even inside an allowed top-level dir. */
+const DENIED_SEGMENTS = new Set(['.git', '.svn', '.hg', 'node_modules', 'build', '.gradle', '.autolua2']);
+/** File names that are never served (secrets, signing material). */
+const DENIED_FILE_RE = /^\.env(?:\..*)?$|\.(?:jks|keystore|pem|key|p12|pfx)$/i;
+/** Largest file served to the device; leaves headroom for protobuf + frame headers under the 16 MiB frame caps. */
+export const MAX_SERVED_FILE_BYTES = Math.min(MAX_WORKER_RX_FRAME_SIZE, MAX_KIT_FRAME_SIZE) - 64 * 1024;
+
+function isServableRelPath(rel: string): boolean {
+  const segs = rel.split(/[\\/]+/).filter(Boolean);
+  if (segs.length < 2 || !SERVABLE_TOP_DIRS.includes(segs[0].toLowerCase())) {
+    return false;
   }
-  return undefined;
+  for (const s of segs) {
+    if (s === '.' || s === '..' || DENIED_SEGMENTS.has(s.toLowerCase())) {
+      return false;
+    }
+  }
+  return !DENIED_FILE_RE.test(segs[segs.length - 1]);
 }
 
-async function tryReadFile(filePath: string | undefined): Promise<Buffer | undefined> {
-  if (!filePath) return undefined;
+/**
+ * Reads `relFromRoot` (relative to the project root) for a debug peer, enforcing:
+ * - the path stays inside the project root, also after resolving symlinks (realpath);
+ * - it lives under src/, ui/ or res/ and matches no deny pattern (.git, .env, keystores, ...);
+ * - it is a regular file no larger than {@link MAX_SERVED_FILE_BYTES}.
+ * Returns `undefined` when the file is missing or not servable.
+ */
+export async function readServableProjectFile(
+  projectRoot: string,
+  relFromRoot: string,
+  onWarning?: (message: string) => void
+): Promise<Buffer | undefined> {
+  const cleaned = relFromRoot.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!cleaned || cleaned.includes('\0')) {
+    return undefined;
+  }
+  const root = path.resolve(projectRoot);
+  const target = path.resolve(root, cleaned);
+  if (!isPathInside(root, target) || !isServableRelPath(path.relative(root, target))) {
+    return undefined;
+  }
+  let realRoot: string;
+  let realTarget: string;
   try {
-    return await fs.readFile(filePath);
+    realRoot = await fs.realpath(root);
+    realTarget = await fs.realpath(target);
+  } catch {
+    return undefined;
+  }
+  if (!isPathInside(realRoot, realTarget) || !isServableRelPath(path.relative(realRoot, realTarget))) {
+    onWarning?.(`拒绝向调试对端提供越界文件（符号链接指向项目允许目录之外）: ${cleaned}`);
+    return undefined;
+  }
+  try {
+    const st = await fs.stat(realTarget);
+    if (!st.isFile()) {
+      return undefined;
+    }
+    if (st.size > MAX_SERVED_FILE_BYTES) {
+      onWarning?.(`文件 ${cleaned} 体积为 ${(st.size / 1024 / 1024).toFixed(2)} MiB，超过调试协议单帧上限 ${(MAX_SERVED_FILE_BYTES / 1024 / 1024).toFixed(2)} MiB，已拒绝发送（建议打包独立 APK）。`);
+      return undefined;
+    }
+    return await fs.readFile(realTarget);
   } catch {
     return undefined;
   }
@@ -103,6 +158,13 @@ export class AutoLuaDebugClient extends EventEmitter {
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
   }> = [];
+  /**
+   * Screenshot responses carry no request id and are matched FIFO. When a request times out the
+   * device may still answer it later; those late replies are dropped instead of being handed to
+   * the next waiting request. Each slot expires so a genuinely dropped request cannot wedge future
+   * screenshots indefinitely.
+   */
+  private lateScreenshotExpiries: number[] = [];
   private nextDumpNodeId = 1;
   private pendingDumpNodes = new Map<number, {
     resolve: (json: string) => void;
@@ -253,6 +315,14 @@ export class AutoLuaDebugClient extends EventEmitter {
     });
   }
 
+  /** Disconnects and detaches all listeners (a no-op 'error' handler stays to avoid unhandled 'error' throws). */
+  public dispose(): void {
+    this.disconnect();
+    this.resourceInterceptor = undefined;
+    this.removeAllListeners();
+    this.on('error', () => { /* disposed */ });
+  }
+
   public disconnect(): void {
     this.closedManually = true;
     this.rejectPendingScreenshots(new Error('调试连接已手动断开'));
@@ -340,7 +410,10 @@ export class AutoLuaDebugClient extends EventEmitter {
         reject,
         timer: setTimeout(() => {
           const idx = this.pendingScreenshots.indexOf(entry);
-          if (idx >= 0) this.pendingScreenshots.splice(idx, 1);
+          if (idx >= 0) {
+            this.pendingScreenshots.splice(idx, 1);
+            this.lateScreenshotExpiries.push(Date.now() + Math.max(timeoutMs, 15000));
+          }
           reject(new Error(`调试协议截图超时 (${timeoutMs}ms)，可能原因：设备引擎未连接或未授权 Root。`));
         }, timeoutMs),
       };
@@ -383,6 +456,7 @@ export class AutoLuaDebugClient extends EventEmitter {
   }
 
   private rejectPendingScreenshots(err: Error): void {
+    this.lateScreenshotExpiries = [];
     const pending = this.pendingScreenshots.splice(0);
     for (const item of pending) {
       clearTimeout(item.timer);
@@ -419,21 +493,30 @@ export class AutoLuaDebugClient extends EventEmitter {
       }
       case InteractionType.kGetCode: {
         const req = decodeGetCodeRequest(payload);
-        void this.handleGetCode(req);
+        this.handleGetCode(req).catch((err) => this.emitAsyncFailure('kGetCode', req.path, err));
         break;
       }
       case InteractionType.kGetResource: {
         const req = decodeWorkerGetResourceRequest(payload);
-        void this.handleWorkerGetResource(req);
+        this.handleWorkerGetResource(req).catch((err) => this.emitAsyncFailure('kGetResource', req.path, err));
         break;
       }
       case ServerMessageType.GET_RESOURCE_REQUEST: {
         const req = decodeAppGetResourceRequest(payload);
-        void this.handleAppGetResource(req);
+        this.handleAppGetResource(req).catch((err) => this.emitAsyncFailure('GET_RESOURCE', req.path, err));
         break;
       }
       case InteractionType.kScreenShotResponse: {
         const resp = decodeScreenShotResponse(payload);
+        const now = Date.now();
+        while (this.lateScreenshotExpiries.length > 0 && this.lateScreenshotExpiries[0] <= now) {
+          this.lateScreenshotExpiries.shift();
+        }
+        if (this.lateScreenshotExpiries.length > 0) {
+          // Late reply to a request that already timed out: drop it so FIFO matching stays aligned.
+          this.lateScreenshotExpiries.shift();
+          break;
+        }
         const pending = this.pendingScreenshots.shift();
         if (pending) {
           clearTimeout(pending.timer);
@@ -480,6 +563,15 @@ export class AutoLuaDebugClient extends EventEmitter {
     }
   }
 
+  private emitAsyncFailure(kind: string, reqPath: string | undefined, err: unknown): void {
+    const msg = err instanceof Error ? err.message : String(err);
+    this.emit('warning', `处理设备 ${kind} 请求失败 (${reqPath ?? ''}): ${msg}`);
+  }
+
+  private readonly warn = (message: string): void => {
+    this.emit('warning', message);
+  };
+
   private async handleGetCode(req: GetCodeRequest): Promise<void> {
     const root = this.resolver.getProjectRoot();
     let data: Buffer | undefined;
@@ -489,18 +581,18 @@ export class AutoLuaDebugClient extends EventEmitter {
       if (req.fromType === CodeFromType.kModule) {
         const modRel = normalized.replace(/\./g, '/');
         candidates.push(
-          path.join('src', `${modRel}.lua`),
-          path.join('src', 'libs', `${modRel}.lua`),
-          path.join('src', modRel),
-          path.join('src', 'libs', modRel),
-          path.join('src', modRel, 'init.lua')
+          `src/${modRel}.lua`,
+          `src/libs/${modRel}.lua`,
+          `src/${modRel}`,
+          `src/libs/${modRel}`,
+          `src/${modRel}/init.lua`
         );
       } else {
-        candidates.push(path.join('src', normalized), path.join('src', 'libs', normalized), normalized);
+        // `normalized` itself is only honoured when it already points into src/, ui/ or res/.
+        candidates.push(`src/${normalized}`, `src/libs/${normalized}`, normalized);
       }
       for (const rel of candidates) {
-        const full = safeJoinInside(root, rel);
-        data = await tryReadFile(full);
+        data = await readServableProjectFile(root, rel, this.warn);
         if (data) break;
       }
     }
@@ -516,22 +608,34 @@ export class AutoLuaDebugClient extends EventEmitter {
   }
 
   private async handleWorkerGetResource(req: WorkerGetResourceRequest): Promise<void> {
-    if (this.resourceInterceptor) {
-      const handled = this.resourceInterceptor(req, (data) => {
-        this.sendWorkerResourceResponse(req.id, data);
-      });
+    const interceptor = this.resourceInterceptor;
+    if (interceptor) {
+      let handled = false;
+      try {
+        handled = interceptor(req, (data) => {
+          try {
+            this.sendWorkerResourceResponse(req.id, data);
+          } catch (err) {
+            this.emitAsyncFailure('kGetResource reply', req.path, err);
+          }
+        });
+      } catch (err) {
+        this.emitAsyncFailure('kGetResource interceptor', req.path, err);
+        handled = false;
+      }
       if (handled) return;
     }
     const root = this.resolver.getProjectRoot();
     let data: Buffer | undefined;
     if (root && req.path) {
-      data = await tryReadFile(safeJoinInside(path.join(root, 'res'), req.path));
+      const rel = req.path.replace(/\\/g, '/').replace(/^\/+/, '');
+      data = await readServableProjectFile(root, `res/${rel}`, this.warn);
     }
     this.sendWorkerResourceResponse(req.id, data ?? Buffer.alloc(0));
   }
 
   private async handleAppGetResource(req: AppGetResourceRequest): Promise<void> {
-    const data = await resolveAppResource(this.resolver.getProjectRoot(), req);
+    const data = await resolveAppResource(this.resolver.getProjectRoot(), req, this.warn);
     if (!this.isConnected) return;
     this.sendRaw(
       ServerMessageType.GET_RESOURCE_RESPONSE,
@@ -543,22 +647,25 @@ export class AutoLuaDebugClient extends EventEmitter {
 
 export async function resolveAppResource(
   projectRoot: string | undefined,
-  req: AppGetResourceRequest
+  req: AppGetResourceRequest,
+  onWarning?: (message: string) => void
 ): Promise<Buffer | undefined> {
   if (!projectRoot || !req.path) return undefined;
-  const cleanPath = req.path.split('?')[0];
-  let baseDir = projectRoot;
+  const cleanPath = req.path.split('?')[0].replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!cleanPath) return undefined;
+  // Typed requests are rooted at their directory; untyped ones must already name src/, ui/ or res/.
+  let prefix = '';
   if (req.type === AppResourceType.UI_CODE) {
-    baseDir = path.join(projectRoot, 'ui');
+    prefix = 'ui/';
   } else if (req.type === AppResourceType.BACKEND_CODE) {
-    baseDir = path.join(projectRoot, 'src');
+    prefix = 'src/';
   } else if (req.type === AppResourceType.RESOURCE) {
-    baseDir = path.join(projectRoot, 'res');
+    prefix = 'res/';
   }
-  const direct = await tryReadFile(safeJoinInside(baseDir, cleanPath));
+  const direct = await readServableProjectFile(projectRoot, `${prefix}${cleanPath}`, onWarning);
   if (direct) return direct;
   if (req.type === AppResourceType.UI_CODE && !cleanPath.endsWith('.lua')) {
-    return tryReadFile(safeJoinInside(baseDir, `${cleanPath}.lua`));
+    return readServableProjectFile(projectRoot, `${prefix}${cleanPath}.lua`, onWarning);
   }
   return undefined;
 }

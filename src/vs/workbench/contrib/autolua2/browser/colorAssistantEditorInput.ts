@@ -14,6 +14,7 @@ export interface IColorAssistantOpenRequest {
 	readonly deviceId?: string;
 	readonly captureNow?: boolean;
 	readonly parseSnippet?: string;
+	readonly initialTab?: 'pick' | 'test' | 'ocr' | 'library';
 }
 
 export class ColorAssistantEditorInput extends EditorInput {

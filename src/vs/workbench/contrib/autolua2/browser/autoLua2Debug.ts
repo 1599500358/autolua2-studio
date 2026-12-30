@@ -344,6 +344,7 @@ export class AutoLua2DebugAdapter extends AbstractDebugAdapter {
 		this.uiOnly = mode === 'ui';
 
 		try {
+			await this.service.assertWorkspaceTrusted('调试 AutoLua2 脚本');
 			if (args.projectPath) {
 				await this.service.refreshProjects();
 				const found = this.service.getProjects().find(p => p.rootPath.toLowerCase() === args.projectPath!.toLowerCase());
@@ -379,6 +380,11 @@ export class AutoLua2DebugAdapter extends AbstractDebugAdapter {
 				return;
 			}
 
+			if (!(await this.service.confirmDeviceConnection(device))) {
+				await this.output('[AutoLua2] 已取消连接未经验证的局域网设备。', 'console');
+				this.terminate();
+				return;
+			}
 			await this.output(`[AutoLua2] 正在连接设备: ${device.name}...`, 'console');
 			const connectRes = await this.service.backend.ensureConnected(device.id);
 			if (connectRes.cancelled) {

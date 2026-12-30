@@ -32,9 +32,17 @@ export function encodeFrame(type: number, payload?: Buffer): Buffer {
 /**
  * Streaming decoder for AutoLua2's 5-byte-header big-endian TCP framing.
  * Handles arbitrary TCP chunk splitting and coalescing.
+ *
+ * Incoming chunks are queued (no per-chunk concatenation) and only joined once a complete
+ * frame is available, so every received byte is copied at most once (O(n) overall even for
+ * multi-MiB screenshot frames split into thousands of TCP chunks). Frames contained in a
+ * single chunk are returned as zero-copy `subarray` views.
  */
 export class FrameDecoder {
-  private buffer: Buffer = Buffer.alloc(0);
+  private chunks: Buffer[] = [];
+  private total = 0;
+  /** Length of the frame currently being assembled (parsed from its header), if known. */
+  private expected: number | undefined;
   private readonly maxFrameSize: number;
 
   constructor(maxFrameSize: number = DEFAULT_MAX_INCOMING_FRAME_SIZE) {
@@ -45,40 +53,91 @@ export class FrameDecoder {
     if (chunk.length === 0) {
       return [];
     }
-    this.buffer = this.buffer.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.buffer, chunk]);
+    this.chunks.push(chunk);
+    this.total += chunk.length;
     const frames: DecodedFrame[] = [];
-    let offset = 0;
 
-    while (this.buffer.length - offset >= HEADER_SIZE) {
-      const totalLen = this.buffer.readUInt32BE(offset);
-      if (totalLen < HEADER_SIZE) {
-        this.buffer = Buffer.alloc(0);
-        throw new Error(`Invalid AutoLua2 frame length: ${totalLen} (< ${HEADER_SIZE})`);
+    while (this.total >= HEADER_SIZE) {
+      if (this.expected === undefined) {
+        const totalLen = this.peekHeader().readUInt32BE(0);
+        if (totalLen < HEADER_SIZE) {
+          this.reset();
+          throw new Error(`Invalid AutoLua2 frame length: ${totalLen} (< ${HEADER_SIZE})`);
+        }
+        if (totalLen > this.maxFrameSize) {
+          this.reset();
+          throw new Error(`AutoLua2 frame too large: ${totalLen} bytes (max ${this.maxFrameSize})`);
+        }
+        this.expected = totalLen;
       }
-      if (totalLen > this.maxFrameSize) {
-        this.buffer = Buffer.alloc(0);
-        throw new Error(`AutoLua2 frame too large: ${totalLen} bytes (max ${this.maxFrameSize})`);
-      }
-      if (this.buffer.length - offset < totalLen) {
+      if (this.total < this.expected) {
         break;
       }
-      const type = this.buffer.readUInt8(offset + 4);
-      const payload = Buffer.from(this.buffer.subarray(offset + HEADER_SIZE, offset + totalLen));
-      frames.push({ type, payload });
-      offset += totalLen;
-    }
-
-    if (offset > 0) {
-      this.buffer = offset === this.buffer.length ? Buffer.alloc(0) : Buffer.from(this.buffer.subarray(offset));
+      const frame = this.take(this.expected);
+      this.expected = undefined;
+      frames.push({ type: frame.readUInt8(4), payload: frame.subarray(HEADER_SIZE) });
     }
     return frames;
   }
 
   public reset(): void {
-    this.buffer = Buffer.alloc(0);
+    this.chunks = [];
+    this.total = 0;
+    this.expected = undefined;
   }
 
   public get bufferedBytes(): number {
-    return this.buffer.length;
+    return this.total;
+  }
+
+  /** Returns the first HEADER_SIZE buffered bytes without consuming them (caller ensures availability). */
+  private peekHeader(): Buffer {
+    const first = this.chunks[0];
+    if (first.length >= HEADER_SIZE) {
+      return first.subarray(0, HEADER_SIZE);
+    }
+    const header = Buffer.allocUnsafe(HEADER_SIZE);
+    let filled = 0;
+    for (const c of this.chunks) {
+      const n = Math.min(c.length, HEADER_SIZE - filled);
+      c.copy(header, filled, 0, n);
+      filled += n;
+      if (filled >= HEADER_SIZE) {
+        break;
+      }
+    }
+    return header;
+  }
+
+  /** Consumes exactly `n` buffered bytes (caller ensures availability). */
+  private take(n: number): Buffer {
+    const first = this.chunks[0];
+    if (first.length >= n) {
+      const out = first.subarray(0, n);
+      if (first.length === n) {
+        this.chunks.shift();
+      } else {
+        this.chunks[0] = first.subarray(n);
+      }
+      this.total -= n;
+      return out;
+    }
+    const out = Buffer.allocUnsafe(n);
+    let filled = 0;
+    while (filled < n) {
+      const c = this.chunks[0];
+      const need = n - filled;
+      if (c.length <= need) {
+        c.copy(out, filled);
+        filled += c.length;
+        this.chunks.shift();
+      } else {
+        c.copy(out, filled, 0, need);
+        this.chunks[0] = c.subarray(need);
+        filled += need;
+      }
+    }
+    this.total -= n;
+    return out;
   }
 }

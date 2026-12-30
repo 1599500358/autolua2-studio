@@ -28,6 +28,21 @@ export const STANDALONE_PKG_PREFIX = 'com.autolua.standalone.';
 
 export const ANDROID_APP_ID_REGEX = /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/;
 
+/** Default AutoLua2 debug-service TCP/UDP port (DebugServerImp). */
+export const DEFAULT_DEBUG_PORT = 8176;
+
+/**
+ * Factory default debug token expected by the AutoLua2 device app. The device protocol cannot
+ * change yet, so it is kept as the single source of truth here (settings may override it).
+ * NOTE: it is sent in plaintext over TCP; only use the debug service on trusted networks / ADB forward.
+ */
+export const DEFAULT_DEBUG_TOKEN = 'AutoLuaByLiZhi';
+
+/** True if `pkg` is a syntactically valid Android application id. */
+export function isValidAndroidAppId(pkg: string | undefined): pkg is string {
+	return typeof pkg === 'string' && pkg.length <= 255 && ANDROID_APP_ID_REGEX.test(pkg);
+}
+
 export function toStandalonePackageId(projectName: string): string {
 	const cleaned = projectName
 		.toLowerCase()
@@ -40,16 +55,59 @@ export function toStandalonePackageId(projectName: string): string {
 	return `${STANDALONE_PKG_PREFIX}${/^[0-9]/.test(cleaned) ? `p_${cleaned}` : cleaned}`;
 }
 
+/**
+ * Resolve the Android application id of a project (custom `android.applicationId` or the
+ * derived standalone id). Throws if a custom id is present but syntactically invalid, so an
+ * unsafe value can never flow into adb shell commands or build manifests.
+ */
 export function resolveProjectPackageId(pkg: Pick<AutoLuaPackageJson, 'name' | 'android'>): string {
 	const custom = pkg.android?.applicationId?.trim();
-	return custom || toStandalonePackageId(pkg.name || 'app');
+	if (custom) {
+		if (!isValidAndroidAppId(custom)) {
+			throw new Error(`package.json 中的 android.applicationId 格式无效: ${JSON.stringify(custom)}（需为合法的反向域名，如 com.example.myapp）`);
+		}
+		return custom;
+	}
+	return toStandalonePackageId(typeof pkg.name === 'string' && pkg.name ? pkg.name : 'app');
 }
+
+/** Like {@link resolveProjectPackageId} but returns `undefined` instead of throwing (for display-only use). */
+export function tryResolveProjectPackageId(pkg: Pick<AutoLuaPackageJson, 'name' | 'android'>): string | undefined {
+	try {
+		return resolveProjectPackageId(pkg);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Sensitive key/credential and build-artifact patterns that are ALWAYS excluded when packaging or
+ * deploying a project. User-configured `excludePatterns` can only add exclusions and can never
+ * remove entries from this deny list.
+ */
+export const MANDATORY_EXCLUDE_PATTERNS: readonly string[] = [
+	'*.jks',
+	'*.keystore',
+	'*.p12',
+	'*.pfx',
+	'*.pem',
+	'*.key',
+	'.env',
+	'.env.*',
+	'.git',
+	'node_modules',
+	'*.apk',
+	'build',
+	'.autolua2-studio',
+	'debug-signing.json',
+];
 
 export const DEFAULT_EXCLUDE_PATTERNS: readonly string[] = [
 	'.git',
 	'.github',
 	'.vscode',
 	'.autolua2',
+	'.autolua2-studio',
 	'.DS_Store',
 	'node_modules',
 	'build',
@@ -59,7 +117,46 @@ export const DEFAULT_EXCLUDE_PATTERNS: readonly string[] = [
 	'README.md',
 	'*.zip',
 	'*.apk',
+	'*.jks',
+	'*.keystore',
+	'*.p12',
+	'*.pfx',
+	'*.pem',
+	'*.key',
+	'.env',
+	'.env.*',
+	'debug-signing.json',
 ];
+
+/**
+ * Merges `DEFAULT_EXCLUDE_PATTERNS`, optional user patterns, and `MANDATORY_EXCLUDE_PATTERNS`
+ * (deduplicated, preserving order) so user settings can never weaken the defaults or mandatory
+ * deny list.
+ */
+export function mergeExcludePatterns(userPatterns?: readonly string[]): string[] {
+	const seen = new Set<string>();
+	const merged: string[] = [];
+	const addAll = (list: readonly string[] | undefined) => {
+		if (!list) {
+			return;
+		}
+		for (const raw of list) {
+			const trimmed = raw.trim();
+			if (!trimmed || trimmed.startsWith('#')) {
+				continue;
+			}
+			const key = trimmed.toLowerCase();
+			if (!seen.has(key)) {
+				seen.add(key);
+				merged.push(trimmed);
+			}
+		}
+	};
+	addAll(DEFAULT_EXCLUDE_PATTERNS);
+	addAll(userPatterns);
+	addAll(MANDATORY_EXCLUDE_PATTERNS);
+	return merged;
+}
 
 export interface IAutoLua2Settings {
 	readonly defaultPort: number;
@@ -240,6 +337,13 @@ export interface IAutoLua2BackendService {
 	readTextFile(filePath: string): Promise<string>;
 	writeTextFile(filePath: string, content: string): Promise<void>;
 	fileExists(filePath: string): Promise<boolean>;
+	/**
+	 * File APIs (read/write/exists/readDirectory/pullFile/...) are restricted to known project
+	 * roots, workspace roots passed to `scanProjects`, the studio data dir and the studio temp dir.
+	 * Call this right after the user explicitly picked a path in an open/save dialog that may lie
+	 * outside those roots (exact paths; a picked directory grants its subtree).
+	 */
+	allowUserSelectedPaths(paths: readonly string[]): Promise<void>;
 
 	// Feature library & image files
 	readFeatureLibrary(filePath: string): Promise<string>;

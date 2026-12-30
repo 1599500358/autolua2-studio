@@ -15,7 +15,7 @@
 - 通过 VS Code 原生 IPC 通道 `autolua2`（`ProxyChannel`）暴露给工作台，完全脱离扩展宿主且不阻塞渲染线程：
   - `node/framing.ts`、`node/proto.ts`：零依赖 Protobuf3 编解码与 5 字节大端 TCP 帧解析。
   - `node/debugClient.ts`、`node/uiDebugClient.ts`：完整对接 AutoLua2 调试协议（端口 `8176` / 令牌 `AutoLuaByLiZhi`、`kGetCode`/`kGetResource`/`102-103`、截图、MLN UI 热重载）。
-  - `node/discovery.ts`、`node/httpDeploy.ts`：UDP 局域网扫描与 HTTP `POST /<projectName>` ZIP 下发。
+  - `node/discovery.ts`：UDP 局域网设备发现扫描（发现结果标记为未校验，连接前需用户确认）。
   - `node/zip.ts`：复用 VS Code 自带 `yazl` 打包扁平 POSIX 根目录 ZIP 并计算与 Gradle 一致的 SHA-256 stamp（不改动 `package.json` 依赖与 `pnpm-lock.yaml`）。
   - `node/adbManager.ts`、`node/projectCore.ts`：ADB 设备管理、端口转发（自动适配模拟器 NAT 内网 IP）、直推完整版/独立版、Logcat、3 套项目模板与校验。
   - `common/autolua2Types.ts`：内嵌完整 `autolua2.d.lua` LuaLS 类型定义。

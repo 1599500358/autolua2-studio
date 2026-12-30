@@ -7,14 +7,44 @@ import * as fs from 'fs/promises';
 import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
-import { AGENT_APP_PACKAGE, STANDALONE_PKG_PREFIX } from '../common/autolua2.js';
+import { AGENT_APP_PACKAGE, STANDALONE_PKG_PREFIX, isValidAndroidAppId } from '../common/autolua2.js';
 import { AdbDeviceInfo, RemoteProjectEntry, StandalonePackageMeta, UiNodeBounds, UiNodeInfo } from '../common/autolua2TypesModel.js';
+import { assertValidPackageName, sanitizePathSegment, shQuote } from './shellUtil.js';
 import { collectProjectFiles, computeProjectStamp } from './zip.js';
 
 export { AGENT_APP_PACKAGE, STANDALONE_PKG_PREFIX };
 
-function shQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
+/** Directory name used for a project on the device (`.../files/standalone/<name>`); never `.`/`..` or containing separators. */
+export function toRemoteProjectDirName(projectName: string): string {
+  return sanitizePathSegment(projectName, 'standalone');
+}
+
+/** True if `value` contains ASCII control characters (incl. NUL, CR, LF) or DEL. */
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True if `name` (one line of device `ls` output) is safe to use as a single remote path segment.
+ * Rejects separators, NUL, quotes, `$`, backticks, backslashes, control chars and `.`/`..`.
+ */
+function isSafeRemoteEntryName(name: string): boolean {
+  return Boolean(name) && name !== '.' && name !== '..' && !/[/\\'"$`]/.test(name) && !hasControlChars(name);
+}
+
+/** Throw unless `remotePath` is an absolute device path without `..` segments or control characters. */
+function assertSafeRemotePath(remotePath: string): string {
+  if (typeof remotePath !== 'string' || !remotePath.startsWith('/') || hasControlChars(remotePath)
+    || remotePath.split('/').some((seg) => seg === '..')) {
+    throw new Error(`非法的设备路径: ${JSON.stringify(remotePath)}`);
+  }
+  return remotePath;
 }
 
 function unescapeXml(value: string): string {
@@ -243,7 +273,7 @@ export class AdbManager {
       pkgs
         .split('\n')
         .map((l) => l.replace(/^package:/, '').trim())
-        .filter(Boolean)
+        .filter((p) => isValidAndroidAppId(p))
     );
     const standaloneMap = new Map<string, StandalonePackageMeta>();
     for (const meta of standaloneList) {
@@ -278,7 +308,7 @@ export class AdbManager {
     const found = new Set<string>();
     for (const rawLine of out.split('\n')) {
       const m = rawLine.match(/\b([a-zA-Z0-9_.]+)\/com\.autolua\.autolua2\.activity\.(?:SplashActivity|HomeActivity)\b/);
-      if (m && m[1] !== AGENT_APP_PACKAGE) {
+      if (m && m[1] !== AGENT_APP_PACKAGE && isValidAndroidAppId(m[1])) {
         found.add(m[1]);
       }
     }
@@ -297,18 +327,20 @@ export class AdbManager {
       if (idx > 0) {
         const k = line.slice(0, idx).trim();
         const v = line.slice(idx + 1).trim();
-        if (k && v) names.set(k, v);
+        if (k && v && isSafeRemoteEntryName(v)) names.set(k, v);
       }
     }
     return pkgs.map((packageName) => ({ packageName, projectName: names.get(packageName) }));
   }
 
   public async isPackageDebuggable(serial: string, packageName: string): Promise<boolean> {
+    assertValidPackageName(packageName);
     const out = await this.shell(serial, `dumpsys package ${shQuote(packageName)} 2>/dev/null | grep -E '(pkgFlags|flags)=\\[' | head -n 4 || true`, 10000);
     return /\b(?:pkgF|f)lags=\[[^\]]*\bDEBUGGABLE\b/.test(out);
   }
 
   public async getPackageVersionInfo(serial: string, packageName: string): Promise<{ versionCode: number; versionName: string } | undefined> {
+    assertValidPackageName(packageName);
     const out = await this.shell(
       serial,
       `dumpsys package ${shQuote(packageName)} 2>/dev/null | grep -E 'versionCode=|versionName=' | head -n 4 || true`,
@@ -326,17 +358,20 @@ export class AdbManager {
   }
 
   public async activateShellServer(serial: string, packageName: string): Promise<string> {
+    assertValidPackageName(packageName);
     const pkgPathOut = await this.shell(serial, `pm path ${shQuote(packageName)} 2>/dev/null | head -n 1 || true`, 8000);
     const apkPath = pkgPathOut.replace(/^package:/, '').trim();
     if (!apkPath) {
       throw new Error(`设备上未安装 ${packageName}，无法启动 ADB Shell 引擎服务。`);
     }
+    assertSafeRemotePath(apkPath);
     const libDirOut = await this.shell(
       serial,
       `dumpsys package ${shQuote(packageName)} 2>/dev/null | grep -m 1 'legacyNativeLibraryDir=' || true`,
       8000
     ).catch(() => '');
-    const legacyDir = libDirOut.replace(/^.*legacyNativeLibraryDir=/, '').trim();
+    const legacyDirRaw = libDirOut.replace(/^.*legacyNativeLibraryDir=/, '').trim();
+    const legacyDir = legacyDirRaw.startsWith('/') && !hasControlChars(legacyDirRaw) ? legacyDirRaw : '';
     const abiSub = await this.shell(
       serial,
       `if [ -d ${shQuote(`${legacyDir}/arm64`)} ]; then echo arm64; elif [ -d ${shQuote(`${legacyDir}/x86_64`)} ]; then echo x86_64; elif [ -d ${shQuote(`${legacyDir}/arm`)} ]; then echo arm; elif [ -d ${shQuote(`${legacyDir}/x86`)} ]; then echo x86; fi`,
@@ -347,7 +382,7 @@ export class AdbManager {
     const appProc = is64 ? '/system/bin/app_process64' : '/system/bin/app_process';
     const safePkg = packageName.replace(/[^a-zA-Z0-9_.]/g, '_');
     const socketName = `autolua2_shell_${safePkg}`;
-    const waitAndExec = `i=0; while [ "$i" -lt 50 ]; do grep -Fq "@${socketName}" /proc/net/unix 2>/dev/null && break; i=$((i+1)); sleep 0.2; done; LD_LIBRARY_PATH="${libPath}" CLASSPATH="${apkPath}" exec ${appProc} /system/bin com.autolua.engine.core.root.Server --socket=${socketName} --socket-only`;
+    const waitAndExec = `i=0; while [ "$i" -lt 50 ]; do grep -Fq ${shQuote(`@${socketName}`)} /proc/net/unix 2>/dev/null && break; i=$((i+1)); sleep 0.2; done; LD_LIBRARY_PATH=${shQuote(libPath)} CLASSPATH=${shQuote(apkPath)} exec ${appProc} /system/bin com.autolua.engine.core.root.Server --socket=${socketName} --socket-only`;
     const cmd = `nohup sh -c ${shQuote(waitAndExec)} >/data/local/tmp/al2_shell_server.log 2>&1 </dev/null &`;
     await this.shell(serial, cmd, 8000);
     return `已通过 ADB Shell (UID 2000) 拉起 ${packageName} 引擎服务 (@${socketName})`;
@@ -412,12 +447,14 @@ export class AdbManager {
   }
 
   public async isPackageInstalled(serial: string, packageName: string): Promise<boolean> {
-    const out = await this.shell(serial, `pm path ${packageName} 2>/dev/null || true`, 10000);
+    assertValidPackageName(packageName);
+    const out = await this.shell(serial, `pm path ${shQuote(packageName)} 2>/dev/null || true`, 10000);
     return out.split('\n').some((line) => line.trim().startsWith('package:'));
   }
 
   public async hasOverlayPermission(serial: string, packageName: string): Promise<boolean> {
-    const out = await this.shell(serial, `appops get ${packageName} SYSTEM_ALERT_WINDOW 2>/dev/null || true`, 5000);
+    assertValidPackageName(packageName);
+    const out = await this.shell(serial, `appops get ${shQuote(packageName)} SYSTEM_ALERT_WINDOW 2>/dev/null || true`, 5000);
     return /:\s*allow\b/i.test(out);
   }
 
@@ -431,40 +468,45 @@ export class AdbManager {
   }
 
   public async launchApp(serial: string, packageName: string, options?: { autoStartDebug?: boolean }): Promise<string> {
+    assertValidPackageName(packageName);
     const extra = options?.autoStartDebug ? ' --ez AUTO_START_DEBUG true' : '';
     return this.shell(
       serial,
-      `am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n ${packageName}/com.autolua.autolua2.activity.SplashActivity${extra}`
+      `am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n ${shQuote(`${packageName}/com.autolua.autolua2.activity.SplashActivity`)}${extra}`
     );
   }
 
   public async openStandaloneConfigUi(serial: string, packageName: string): Promise<string> {
+    assertValidPackageName(packageName);
     return this.shell(
       serial,
-      `am start -n ${packageName}/com.autolua.autolua2.activity.SplashActivity --ez OPEN_UI_ONLY true`
+      `am start -n ${shQuote(`${packageName}/com.autolua.autolua2.activity.SplashActivity`)} --ez OPEN_UI_ONLY true`
     );
   }
 
   public async stopApp(serial: string, packageName: string): Promise<void> {
+    assertValidPackageName(packageName);
     if (packageName !== AGENT_APP_PACKAGE) {
+      const inner = `am start-foreground-service -n ${shQuote(`${packageName}/com.autolua.autolua2.MainService`)} -a com.autolua.autolua2.ACTION_EXIT_APP`;
       await this.shell(
         serial,
-        `su -c 'am start-foreground-service -n ${packageName}/com.autolua.autolua2.MainService -a com.autolua.autolua2.ACTION_EXIT_APP' 2>/dev/null || true`
+        `su -c ${shQuote(inner)} 2>/dev/null || true`
       ).catch(() => undefined);
     }
     await this.shell(serial, `am force-stop ${shQuote(packageName)}`).catch(() => undefined);
   }
 
   public async grantCommonPermissions(serial: string, packageName: string): Promise<string[]> {
+    assertValidPackageName(packageName);
     const notes: string[] = [];
     try {
-      await this.shell(serial, `appops set ${packageName} SYSTEM_ALERT_WINDOW allow`);
+      await this.shell(serial, `appops set ${shQuote(packageName)} SYSTEM_ALERT_WINDOW allow`);
       notes.push('SYSTEM_ALERT_WINDOW: allow');
     } catch (e) {
       notes.push(`SYSTEM_ALERT_WINDOW 失败: ${(e as Error).message}`);
     }
     try {
-      await this.shell(serial, `pm grant ${packageName} android.permission.POST_NOTIFICATIONS`);
+      await this.shell(serial, `pm grant ${shQuote(packageName)} android.permission.POST_NOTIFICATIONS`);
       notes.push('POST_NOTIFICATIONS: granted');
     } catch {
       notes.push('POST_NOTIFICATIONS: 跳过（Android 12 及以下无需单独授予）');
@@ -481,10 +523,13 @@ export class AdbManager {
 
     for (const meta of standalonePkgs) {
       const pkg = meta.packageName;
+      if (!isValidAndroidAppId(pkg)) {
+        continue;
+      }
       const base = `/storage/emulated/0/Android/data/${pkg}/files/standalone`;
-      const out = await this.shell(serial, `ls -1 ${shQuote(base)} 2>/dev/null || su -c ${shQuote(`ls -1 "${base}" 2>/dev/null`)} 2>/dev/null || true`).catch(() => '');
-      const names = out.split('\n').map((s) => s.trim()).filter((s) => Boolean(s) && !s.startsWith('ls:'));
-      if (names.length === 0 && meta.projectName) {
+      const out = await this.shell(serial, `ls -1 ${shQuote(base)} 2>/dev/null || su -c ${shQuote(`ls -1 ${shQuote(base)} 2>/dev/null`)} 2>/dev/null || true`).catch(() => '');
+      const names = out.split('\n').map((s) => s.trim()).filter((s) => Boolean(s) && !s.startsWith('ls:') && isSafeRemoteEntryName(s));
+      if (names.length === 0 && meta.projectName && isSafeRemoteEntryName(meta.projectName)) {
         results.push({
           packageName: pkg,
           kind: 'standalone',
@@ -516,6 +561,7 @@ export class AdbManager {
   }
 
   private async runPrivilegedOrRunAs(serial: string, packageName: string, cmd: string): Promise<void> {
+    assertValidPackageName(packageName);
     try {
       await this.shell(serial, `run-as ${shQuote(packageName)} sh -c ${shQuote(cmd)}`, 60000);
       return;
@@ -548,6 +594,7 @@ export class AdbManager {
       projectVersion,
       excludePatterns,
     } = options;
+    assertValidPackageName(packageName);
     if (packageName === AGENT_APP_PACKAGE) {
       throw new Error('AutoLua2 Agent 不再支持项目下发（请在调试连接下直接运行/调试，或打包独立 APK 后热推）。');
     }
@@ -566,7 +613,7 @@ export class AdbManager {
     const isPreserved = (rel: string): boolean =>
       preserveList.some((p) => (p.endsWith('/') ? rel.startsWith(p) : rel === p));
 
-    const safeName = projectName.replace(/[/\\:*?"<>|]+/g, '_').trim() || 'standalone';
+    const safeName = toRemoteProjectDirName(projectName);
     const remoteBase = `/storage/emulated/0/Android/data/${packageName}/files/standalone/${safeName}`;
 
     const files = await collectProjectFiles(localRoot, excludePatterns);
@@ -628,7 +675,7 @@ export class AdbManager {
         const stale = oldManifestRaw
           .split('\n')
           .map((s) => s.trim().replace(/\\/g, '/').replace(/^\.\//, ''))
-          .filter((rel) => Boolean(rel) && !rel.includes('..') && !fileSet.has(rel) && !isPreserved(rel));
+          .filter((rel) => Boolean(rel) && !rel.startsWith('/') && !rel.split('/').includes('..') && !hasControlChars(rel) && !fileSet.has(rel) && !isPreserved(rel));
         cleanCmd = stale.length > 0
           ? stale.map((rel) => `rm -f ${shQuote(`${remoteBase}/${rel}`)}`).join('; ') + `; mkdir -p ${shQuote(remoteBase)}`
           : `mkdir -p ${shQuote(remoteBase)}`;
@@ -657,11 +704,19 @@ export class AdbManager {
 
       // Restore writable ownership/mode so the app UID can update res/config.json and later re-extract.
       const pkgDataDir = `/storage/emulated/0/Android/data/${packageName}`;
-      await this.shell(
+      const ownerOut = await this.shell(
         serial,
-        `chmod -R ug+rwX ${shQuote(remoteBase)} 2>/dev/null || true; owner=$(stat -c '%u:%g' ${shQuote(pkgDataDir)} 2>/dev/null || true); [ -n "$owner" ] && su -c "chown -R $owner ${shQuote(remoteBase)}" 2>/dev/null || true`,
+        `chmod -R ug+rwX ${shQuote(remoteBase)} 2>/dev/null || true; stat -c '%u:%g' ${shQuote(pkgDataDir)} 2>/dev/null || true`,
         15000
-      ).catch(() => undefined);
+      ).catch(() => '');
+      const owner = ownerOut.split('\n').map((s) => s.trim()).find((s) => /^\d+:\d+$/.test(s));
+      if (owner) {
+        await this.shell(
+          serial,
+          `su -c ${shQuote(`chown -R ${owner} ${shQuote(remoteBase)}`)} 2>/dev/null || true`,
+          15000
+        ).catch(() => undefined);
+      }
 
       return { remotePath: remoteBase, fileCount: manifestEntries.length };
     } finally {
@@ -670,6 +725,7 @@ export class AdbManager {
   }
 
   public async pullFile(serial: string, remotePath: string, localPath: string): Promise<void> {
+    assertSafeRemotePath(remotePath);
     await fs.mkdir(path.dirname(localPath), { recursive: true });
     try {
       await this.exec(['-s', serial, 'pull', remotePath, localPath], 30000);
@@ -677,12 +733,18 @@ export class AdbManager {
     } catch (directErr) {
       const tmpRemote = `/data/local/tmp/al2_pull_${Date.now()}`;
       const pkgMatch = remotePath.match(/\/Android\/data\/([^/]+)\//);
+      const runAsPkg = pkgMatch && isValidAndroidAppId(pkgMatch[1]) ? pkgMatch[1] : undefined;
+      const suCopy = () => this.shell(
+        serial,
+        `su -c ${shQuote(`cp ${shQuote(remotePath)} ${shQuote(tmpRemote)} && chmod 644 ${shQuote(tmpRemote)}`)}`,
+        20000
+      );
       try {
-        if (pkgMatch) {
-          await this.shell(serial, `run-as ${shQuote(pkgMatch[1])} cat ${shQuote(remotePath)} > ${shQuote(tmpRemote)}`, 20000)
-            .catch(() => this.shell(serial, `su -c ${shQuote(`cp "${remotePath}" "${tmpRemote}" && chmod 644 "${tmpRemote}"`)}`, 20000));
+        if (runAsPkg) {
+          await this.shell(serial, `run-as ${shQuote(runAsPkg)} cat ${shQuote(remotePath)} > ${shQuote(tmpRemote)}`, 20000)
+            .catch(() => suCopy());
         } else {
-          await this.shell(serial, `su -c ${shQuote(`cp "${remotePath}" "${tmpRemote}" && chmod 644 "${tmpRemote}"`)}`, 20000);
+          await suCopy();
         }
         await this.exec(['-s', serial, 'pull', tmpRemote, localPath], 30000);
       } catch {
@@ -712,6 +774,7 @@ export class AdbManager {
   }
 
   public async pushFile(serial: string, localPath: string, remotePath: string): Promise<void> {
+    assertSafeRemotePath(remotePath);
     await this.exec(['-s', serial, 'push', localPath, remotePath], 30000);
     if (remotePath.includes('/Android/data/')) {
       await this.shell(serial, `chmod ug+rw ${shQuote(remotePath)} 2>/dev/null || true`, 5000).catch(() => undefined);
@@ -756,6 +819,7 @@ export class AdbManager {
         'AutoLuaScript:V',
         'UserInterfaceImp:V',
         'OcrServiceImp:V',
+        'MnnOcrJni:V',
         'HttpServiceImp:V',
         'DebugServerImp:V',
         'DebugServiceImp:V',
@@ -787,12 +851,22 @@ export class AdbManager {
       const text = chunk.trim();
       if (text) onLine(`[adb stderr] ${text}`);
     });
-    proc.on('close', () => {
+    proc.on('error', (err) => {
+      onLine(`[adb error] ${err.message}`);
       if (this.logcatProc === proc) {
         this.logcatProc = undefined;
         this.logcatSerial = undefined;
+        onExit?.();
       }
-      onExit?.();
+    });
+    proc.on('close', () => {
+      // Only the currently active logcat process may report exit; a process replaced by a newer
+      // startLogcat()/stopLogcat() call must not clear state or fire the (stale) onExit callback.
+      if (this.logcatProc === proc) {
+        this.logcatProc = undefined;
+        this.logcatSerial = undefined;
+        onExit?.();
+      }
     });
   }
 

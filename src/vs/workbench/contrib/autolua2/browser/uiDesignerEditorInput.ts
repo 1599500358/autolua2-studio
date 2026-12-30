@@ -7,11 +7,19 @@ import { Codicon } from '../../../../base/common/codicons.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
-import { EditorInputCapabilities } from '../../../common/editor.js';
+import { EditorInputCapabilities, GroupIdentifier, IRevertOptions, ISaveOptions, IUntypedEditorInput } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 
 export interface IUiDesignerOpenRequest {
 	readonly projectRoot?: string;
+}
+
+/** Implemented by the UI designer pane while it is showing this input. */
+export interface IUiDesignerSaveDelegate {
+	/** Persists the edited ui.json; resolves `true` on success. */
+	save(): Promise<boolean>;
+	/** Discards unsaved edits (e.g. "Don't Save" on close). */
+	revert(): Promise<void>;
 }
 
 export class UiDesignerEditorInput extends EditorInput {
@@ -20,6 +28,9 @@ export class UiDesignerEditorInput extends EditorInput {
 	static readonly RESOURCE = URI.from({ scheme: 'autolua2', authority: 'ui-designer', path: '/form' });
 
 	pendingRequest: IUiDesignerOpenRequest | undefined;
+
+	private dirty = false;
+	private delegate: IUiDesignerSaveDelegate | undefined;
 
 	override get typeId(): string {
 		return UiDesignerEditorInput.ID;
@@ -30,7 +41,41 @@ export class UiDesignerEditorInput extends EditorInput {
 	}
 
 	override get capabilities(): EditorInputCapabilities {
-		return EditorInputCapabilities.Readonly | EditorInputCapabilities.Singleton;
+		// Not Readonly: the designer edits ui.json, so the workbench must track dirty state and offer save on close.
+		return EditorInputCapabilities.Singleton;
+	}
+
+	setSaveDelegate(delegate: IUiDesignerSaveDelegate | undefined): void {
+		this.delegate = delegate;
+	}
+
+	setDirty(dirty: boolean): void {
+		if (this.dirty !== dirty) {
+			this.dirty = dirty;
+			this._onDidChangeDirty.fire();
+		}
+	}
+
+	override isDirty(): boolean {
+		return this.dirty;
+	}
+
+	override async save(_group: GroupIdentifier, _options?: ISaveOptions): Promise<EditorInput | IUntypedEditorInput | undefined> {
+		if (!this.dirty) {
+			return this;
+		}
+		if (!this.delegate) {
+			return undefined;
+		}
+		const ok = await this.delegate.save();
+		return ok ? this : undefined;
+	}
+
+	override async revert(_group: GroupIdentifier, _options?: IRevertOptions): Promise<void> {
+		if (this.delegate) {
+			await this.delegate.revert();
+		}
+		this.setDirty(false);
 	}
 
 	override getName(): string {
@@ -47,5 +92,10 @@ export class UiDesignerEditorInput extends EditorInput {
 
 	override matches(otherInput: unknown): boolean {
 		return otherInput instanceof UiDesignerEditorInput;
+	}
+
+	override dispose(): void {
+		this.delegate = undefined;
+		super.dispose();
 	}
 }

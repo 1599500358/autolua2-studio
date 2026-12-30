@@ -15,7 +15,9 @@ import {
   ProjectTemplateKind,
   ProjectValidationIssue,
 } from '../common/autolua2TypesModel.js';
+import { MAX_SERVED_FILE_BYTES } from './debugClient.js';
 import { MAX_WORKER_RX_FRAME_SIZE } from './framing.js';
+import { resolveInside } from './shellUtil.js';
 import { collectProjectFiles, packageProjectToZip } from './zip.js';
 import { buildProjectTemplate } from '../common/templates.js';
 
@@ -125,7 +127,7 @@ export async function createProjectOnDisk(
   await fs.mkdir(rootPath, { recursive: true });
   const files = buildProjectTemplate(kind, name, version, description);
   for (const file of files) {
-    const full = path.join(rootPath, ...file.relativePath.split('/'));
+    const full = resolveInside(rootPath, path.join(...file.relativePath.split('/')));
     await fs.mkdir(path.dirname(full), { recursive: true });
     await fs.writeFile(full, file.content, 'utf8');
   }
@@ -253,11 +255,11 @@ export async function validateProject(
   const files = await collectProjectFiles(rootPath, excludePatterns);
   for (const rel of files) {
     const stat = await fs.stat(path.join(rootPath, ...rel.split('/')));
-    if (stat.size > MAX_WORKER_RX_FRAME_SIZE - 1024) {
+    if (stat.size > MAX_SERVED_FILE_BYTES) {
       issues.push({
         severity: 'warning',
         file: rel,
-        message: `单文件体积为 ${(stat.size / 1024 / 1024).toFixed(2)} MiB，接近/超过 C++ DebugService 2 MiB 帧上限，远程动态拉取可能失败（建议打包独立 APK）。`,
+        message: `单文件体积为 ${(stat.size / 1024 / 1024).toFixed(2)} MiB，超过调试协议可传输上限 ${(MAX_SERVED_FILE_BYTES / 1024 / 1024).toFixed(2)} MiB（C++ DebugService 帧上限 ${(MAX_WORKER_RX_FRAME_SIZE / 1024 / 1024).toFixed(0)} MiB），远程动态拉取将失败（建议打包独立 APK）。`,
       });
     }
   }

@@ -7,6 +7,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { ZipFile } from 'yazl';
+import { mergeExcludePatterns } from '../common/autolua2.js';
 
 export interface PackagedProject {
 	buffer: Buffer;
@@ -42,8 +43,8 @@ function createMatcher(patterns: readonly string[]): (relPosix: string, baseName
 	};
 }
 
-async function loadIgnorePatterns(rootPath: string, baseExcludes: readonly string[]): Promise<string[]> {
-	const all = [...baseExcludes];
+async function loadIgnorePatterns(rootPath: string, baseExcludes?: readonly string[]): Promise<string[]> {
+	const all = mergeExcludePatterns(baseExcludes);
 	try {
 		const content = await fs.readFile(path.join(rootPath, '.autoluaignore'), 'utf8');
 		all.push(...content.split(/\r?\n/));
@@ -53,7 +54,7 @@ async function loadIgnorePatterns(rootPath: string, baseExcludes: readonly strin
 	return all;
 }
 
-export async function collectProjectFiles(rootPath: string, excludePatterns: readonly string[]): Promise<string[]> {
+export async function collectProjectFiles(rootPath: string, excludePatterns: readonly string[] = []): Promise<string[]> {
 	const patterns = await loadIgnorePatterns(rootPath, excludePatterns);
 	const isExcluded = createMatcher(patterns);
 	const collected: string[] = [];

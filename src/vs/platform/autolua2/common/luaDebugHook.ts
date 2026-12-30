@@ -2,6 +2,8 @@
  *  Copyright (c) Microsoft Corporation. All rights reserved.
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
+import { luaQuote } from './luaString.js';
+
 export const DBG_RESOURCE_PREFIX = '__autolua2_dbg__/';
 
 export interface LuaBreakpointSpec {
@@ -43,12 +45,12 @@ export function buildLuaEntrySnippet(options?: { initEntry?: string; mainEntry?:
   const mainFile = normalizeEntryForLoadfile(options?.mainEntry?.trim() || 'src/main.lua') || 'main.lua';
   if (initFile && initFile !== mainFile) {
     return `do
-  local okInit, fnInit = pcall(loadfile, ${JSON.stringify(initFile)})
+  local okInit, fnInit = pcall(loadfile, ${luaQuote(initFile)})
   if okInit and type(fnInit) == "function" then fnInit() end
-  loadfile(${JSON.stringify(mainFile)})()
+  loadfile(${luaQuote(mainFile)})()
 end`;
   }
-  return `loadfile(${JSON.stringify(mainFile)})()`;
+  return `loadfile(${luaQuote(mainFile)})()`;
 }
 
 export interface LuaDebugBuildOptions {
@@ -68,8 +70,8 @@ export function buildLuaDebugPayload(options: LuaDebugBuildOptions): { code: str
     options.mode === 'project'
       ? buildLuaEntrySnippet({ initEntry: options.initEntry, mainEntry: options.mainEntry })
       : `do
-  local __src = ${JSON.stringify(options.fileCode ?? '')}
-  local __chunk, __err = load(__src, ${JSON.stringify(options.fileChunkName ?? 'main.lua')}, "t")
+  local __src = ${luaQuote(options.fileCode ?? '')}
+  local __chunk, __err = load(__src, ${luaQuote(options.fileChunkName ?? 'main.lua')}, "t")
   if not __chunk then error(__err) end
   __chunk()
 end`;
@@ -79,16 +81,7 @@ end`;
   }
 
   // Encode breakpoints table as a Lua literal so the hook needs no JSON parser for startup.
-  const bpLines: string[] = [];
-  for (const [fileKey, list] of Object.entries(options.breakpoints)) {
-    if (list.length === 0) continue;
-    const entries = list.map((bp) => {
-      const cond = bp.condition ? JSON.stringify(bp.condition) : 'true';
-      return `[${bp.line}] = ${cond}`;
-    });
-    bpLines.push(`[${JSON.stringify(fileKey.toLowerCase())}] = { ${entries.join(', ')} }`);
-  }
-  const bpLuaLiteral = `{ ${bpLines.join(', ')} }`;
+  const bpLuaLiteral = serializeBreakpointsToLua(options.breakpoints);
 
   // Pure Lua 5.4.7 remote debugger using debug.sethook + loadresource("__autolua2_dbg__/...").
   // Replies from the VS Code adapter are plain line-oriented commands:
@@ -322,8 +315,14 @@ export function serializeBreakpointsToLua(breakpoints: BreakpointMap): string {
   const parts: string[] = [];
   for (const [fileKey, list] of Object.entries(breakpoints)) {
     if (list.length === 0) continue;
-    const entries = list.map((bp) => `[${bp.line}] = ${bp.condition ? JSON.stringify(bp.condition) : 'true'}`);
-    parts.push(`[${JSON.stringify(fileKey.toLowerCase())}] = { ${entries.join(', ')} }`);
+    const entries = list.map((bp) => `[${luaLineNumber(bp.line)}] = ${bp.condition ? luaQuote(bp.condition) : 'true'}`);
+    parts.push(`[${luaQuote(fileKey.toLowerCase())}] = { ${entries.join(', ')} }`);
   }
   return `{ ${parts.join(', ')} }`;
+}
+
+/** Breakpoint lines are interpolated into Lua source: force a safe non-negative integer literal. */
+function luaLineNumber(line: number): string {
+  const n = Math.trunc(Number(line));
+  return Number.isFinite(n) && n >= 0 ? String(n) : '0';
 }

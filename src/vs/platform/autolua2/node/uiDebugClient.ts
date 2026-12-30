@@ -6,7 +6,7 @@ import { EventEmitter } from 'events';
 import * as fs from 'fs/promises';
 import * as net from 'net';
 import * as path from 'path';
-import { ProjectFileResolver, resolveAppResource } from './debugClient.js';
+import { MAX_SERVED_FILE_BYTES, ProjectFileResolver, resolveAppResource } from './debugClient.js';
 import { AUTH_MESSAGE_MAX_SIZE, FrameDecoder, encodeFrame } from './framing.js';
 import {
   MlnInstruction,
@@ -23,6 +23,19 @@ import {
   encodeMlnRemoveCommand,
   encodeMlnUpdateCommand,
 } from './proto.js';
+import { isPathInside } from './shellUtil.js';
+
+async function readUiFileCapped(filePath: string): Promise<Buffer | undefined> {
+  try {
+    const st = await fs.stat(filePath);
+    if (!st.isFile() || st.size > MAX_SERVED_FILE_BYTES) {
+      return undefined;
+    }
+    return await fs.readFile(filePath);
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * TCP client for AutoLua2's UI_DEBUG session (MLN HotReload over 5-byte BE framing).
@@ -164,6 +177,13 @@ export class AutoLuaUiDebugClient extends EventEmitter {
     this.authenticated = false;
   }
 
+  /** Disconnects and detaches all listeners (a no-op 'error' handler stays to avoid unhandled 'error' throws). */
+  public dispose(): void {
+    this.disconnect();
+    this.removeAllListeners();
+    this.on('error', () => { /* disposed */ });
+  }
+
   private send(type: number, payload: Buffer): void {
     if (!this.isConnected || !this.socket) {
       throw new Error('尚未连接 UI 热重载调试会话。');
@@ -197,14 +217,14 @@ export class AutoLuaUiDebugClient extends EventEmitter {
     const mainFile = path.join(uiDir, 'main.lua');
     const entryUrl = `http://127.0.0.1:${remotePort}/ui/main.lua`;
     this.setEntryFile(entryUrl, 'main.lua', '');
-    const mainBytes = await fs.readFile(mainFile).catch(() => undefined);
+    const mainBytes = await readUiFileCapped(mainFile);
     if (mainBytes) {
       this.updateFile(mainFile, 'main.lua', mainBytes);
     }
-    if (changedFile && path.resolve(changedFile) !== path.resolve(mainFile)) {
+    if (changedFile && path.resolve(changedFile) !== path.resolve(mainFile) && isPathInside(uiDir, changedFile)) {
       const rel = path.relative(uiDir, changedFile).replace(/\\/g, '/');
-      if (rel && !rel.startsWith('..')) {
-        const bytes = await fs.readFile(changedFile).catch(() => undefined);
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        const bytes = await readUiFileCapped(changedFile);
         if (bytes) {
           this.updateFile(changedFile, rel, bytes);
         }
@@ -216,8 +236,9 @@ export class AutoLuaUiDebugClient extends EventEmitter {
   private handleFrame(type: number, payload: Buffer): void {
     if (type === ServerMessageType.GET_RESOURCE_REQUEST) {
       const req = decodeAppGetResourceRequest(payload);
-      void (async () => {
-        const data = await resolveAppResource(this.resolver.getProjectRoot(), req);
+      const warn = (text: string) => this.emit('log', { text, isError: true });
+      (async () => {
+        const data = await resolveAppResource(this.resolver.getProjectRoot(), req, warn);
         if (this.isConnected && this.socket) {
           this.socket.write(
             encodeFrame(
@@ -226,7 +247,9 @@ export class AutoLuaUiDebugClient extends EventEmitter {
             )
           );
         }
-      })();
+      })().catch((err) => {
+        warn(`处理 UI 资源请求失败 (${req.path}): ${err instanceof Error ? err.message : String(err)}`);
+      });
     } else if (type === MlnInstruction.LOG) {
       this.emit('log', decodeMlnLogOrError(payload, false));
     } else if (type === MlnInstruction.ERROR) {

@@ -5,7 +5,6 @@
 
 import { Codicon } from '../../../../base/common/codicons.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
-import { URI } from '../../../../base/common/uri.js';
 import { isCodeEditor } from '../../../../editor/browser/editorBrowser.js';
 import { EditorContextKeys } from '../../../../editor/common/editorContextKeys.js';
 import { localize2 } from '../../../../nls.js';
@@ -34,6 +33,7 @@ import {
 import { buildLuaEntrySnippet } from '../../../../platform/autolua2/common/luaDebugHook.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IHostService } from '../../../services/host/browser/host.js';
+import { IWorkspaceEditingService } from '../../../services/workspaces/common/workspaceEditing.js';
 import { IDebugService } from '../../debug/common/debug.js';
 import {
 	AUTOLUA2_WORKER_PAUSED,
@@ -215,6 +215,11 @@ async function connectDeviceWithAutoSetup(
 	const progressService = accessor.get(IProgressService);
 	const fileDialog = accessor.get(IFileDialogService);
 
+	await service.assertWorkspaceTrusted('连接设备调试服务');
+	if (!(await service.confirmDeviceConnection(dev))) {
+		return undefined;
+	}
+
 	let cancelled = false;
 
 	return progressService.withProgress(
@@ -246,6 +251,7 @@ async function connectDeviceWithAutoSetup(
 					if (!picked?.[0] || cancelled) {
 						return undefined;
 					}
+					await service.allowUserSelectedPaths([picked[0].fsPath]);
 					res = await service.backend.ensureConnected(dev.id, {
 						useAdbForward: opts.useAdbForward,
 						projectRoot,
@@ -322,6 +328,17 @@ async function deployStandaloneAdb(
 	return { packageName: res.packageName, fileCount: res.fileCount };
 }
 
+async function ensureProjectInExplorer(accessor: ServicesAccessor, projectRoot: string): Promise<void> {
+	const ws = accessor.get(IWorkspaceContextService);
+	const wsEdit = accessor.get(IWorkspaceEditingService);
+	const norm = (p: string) => p.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+	const target = norm(projectRoot);
+	const exists = ws.getWorkspace().folders.some(f => f.uri.scheme === 'file' && norm(f.uri.fsPath) === target);
+	if (!exists) {
+		await wsEdit.addFolders([{ uri: toFileUri(projectRoot) }], true);
+	}
+}
+
 export function registerAutoLua2Commands(): void {
 	const viewProjects = ContextKeyExpr.equals('view', AUTOLUA2_PROJECTS_VIEW_ID);
 	const viewDevices = ContextKeyExpr.equals('view', AUTOLUA2_DEVICES_VIEW_ID);
@@ -342,7 +359,6 @@ export function registerAutoLua2Commands(): void {
 		const qp = a.get(IQuickInputService);
 		const fileDialog = a.get(IFileDialogService);
 		const editorService = a.get(IEditorService);
-		const hostService = a.get(IHostService);
 		const ws = a.get(IWorkspaceContextService);
 		const notify = a.get(INotificationService);
 
@@ -374,14 +390,13 @@ export function registerAutoLua2Commands(): void {
 			openLabel: '在此目录下创建项目',
 		});
 		if (!picked?.[0]) { return; }
+		await service.allowUserSelectedPaths([picked[0].fsPath]);
 
 		const createdDir = await service.backend.createProject(picked[0].fsPath, tpl.template, name.trim(), version.trim() || '1.0.0', description.trim());
 		const proj = await service.addExternalProject(createdDir);
+		await ensureProjectInExplorer(a, proj.rootPath);
 		notify.info(`已创建 AutoLua2 项目「${proj.name}」: ${proj.rootPath}`);
 		await editorService.openEditor({ resource: toFileUri(joinFsPath(proj.rootPath, 'src', 'main.lua')) });
-		if (ws.getWorkspace().folders.length === 0) {
-			void hostService.openWindow([{ folderUri: toFileUri(proj.rootPath) }], { forceNewWindow: false });
-		}
 	}, { icon: Codicon.newFolder, menu: [{ id: MenuId.ViewTitle, when: viewProjects, group: 'navigation', order: 1 }] });
 
 	reg('autolua2.project.addExternal', '添加已有项目目录', async a => {
@@ -397,9 +412,18 @@ export function registerAutoLua2Commands(): void {
 			openLabel: '添加为 AutoLua2 项目',
 		});
 		if (!picked?.[0]) { return; }
+		await service.allowUserSelectedPaths([picked[0].fsPath]);
 		const proj = await service.addExternalProject(picked[0].fsPath);
+		await ensureProjectInExplorer(a, proj.rootPath);
 		notify.info(`已添加并激活项目: ${proj.name} (v${proj.version})`);
 	}, { icon: Codicon.folderOpened, menu: [{ id: MenuId.ViewTitle, when: viewProjects, group: 'navigation', order: 2 }] });
+
+	reg('autolua2.project.openInExplorer', '在侧边栏 Explorer 中显示项目', async (a, arg) => {
+		const proj = await pickProject(a, arg);
+		if (!proj) { return; }
+		await ensureProjectInExplorer(a, proj.rootPath);
+		await a.get(ICommandService).executeCommand('workbench.view.explorer');
+	}, { icon: Codicon.files });
 
 	reg('autolua2.project.removeExternal', '从列表移除项目', async (a, arg) => {
 		const service = a.get(IAutoLua2WorkbenchService);
@@ -473,6 +497,7 @@ export function registerAutoLua2Commands(): void {
 			filters: [{ name: 'ZIP 压缩包', extensions: ['zip'] }],
 		});
 		if (!uri) { return; }
+		await service.allowUserSelectedPaths([uri.fsPath]);
 		const res = await service.backend.exportZip(proj.rootPath, proj.name, proj.version, uri.fsPath);
 		notify.info(`已导出 ${baseNameFsPath(uri.fsPath)}（${res.fileCount} 个文件，${(res.bytes / 1024).toFixed(1)} KB）`);
 	}, { icon: Codicon.fileZip });
@@ -550,7 +575,9 @@ export function registerAutoLua2Commands(): void {
 
 	// ==================== Devices ====================
 	reg('autolua2.device.refresh', '刷新设备列表', async a => {
-		const count = await a.get(IAutoLua2WorkbenchService).refreshAdb();
+		const service = a.get(IAutoLua2WorkbenchService);
+		await service.assertWorkspaceTrusted('刷新 ADB 设备');
+		const count = await service.refreshAdb();
 		a.get(INotificationService).status(`已刷新 ADB 设备，检测到 ${count} 台`, { hideAfter: 3000 });
 	}, { icon: Codicon.refresh, menu: [{ id: MenuId.ViewTitle, when: viewDevices, group: 'navigation', order: 3 }] });
 
@@ -577,6 +604,7 @@ export function registerAutoLua2Commands(): void {
 		], { placeHolder: '选择添加设备方式' });
 		if (!mode) { return; }
 		if (mode.value === 'adb') {
+			await service.assertWorkspaceTrusted('连接无线 ADB 设备');
 			const addr = await qp.input({ prompt: '输入无线 ADB 地址 (host:port)', placeHolder: '192.168.1.100:5555' });
 			if (!addr?.trim()) { return; }
 			const out = await service.backend.connectWirelessAdb(addr.trim());
@@ -597,7 +625,7 @@ export function registerAutoLua2Commands(): void {
 			if (pStr === undefined) { return; }
 			port = Number.parseInt(pStr, 10) || settings.defaultPort;
 		}
-		const token = await qp.input({ prompt: '认证令牌 (Token)', value: settings.defaultToken });
+		const token = await qp.input({ prompt: '认证令牌 (Token)', value: settings.defaultToken, password: true });
 		if (token === undefined) { return; }
 		const name = await qp.input({ prompt: '设备别名', value: host });
 		if (name === undefined) { return; }
@@ -619,7 +647,7 @@ export function registerAutoLua2Commands(): void {
 		if (!host?.trim()) { return; }
 		const portStr = await qp.input({ prompt: '调试端口', value: String(dev.port) });
 		if (portStr === undefined) { return; }
-		const token = await qp.input({ prompt: '认证令牌', value: dev.token });
+		const token = await qp.input({ prompt: '认证令牌', value: dev.token, password: true });
 		if (token === undefined) { return; }
 		await service.saveDevice({
 			name: name.trim() || host.trim(),
@@ -727,6 +755,7 @@ export function registerAutoLua2Commands(): void {
 
 	reg('autolua2.device.launchApp', '启动设备上 AutoLua2 Agent / 独立应用', async (a, arg) => {
 		const service = a.get(IAutoLua2WorkbenchService);
+		await service.assertWorkspaceTrusted('启动设备应用');
 		const dev = await pickDevice(a, arg);
 		if (!dev?.adbSerial) { throw new Error('该设备未关联 ADB。'); }
 		const pkg = await pickTargetPackage(a, dev);
@@ -746,6 +775,7 @@ export function registerAutoLua2Commands(): void {
 
 	reg('autolua2.device.grantPermissions', '授予悬浮窗与通知权限 (ADB)', async (a, arg) => {
 		const service = a.get(IAutoLua2WorkbenchService);
+		await service.assertWorkspaceTrusted('授予设备应用权限');
 		const dev = await pickDevice(a, arg);
 		if (!dev?.adbSerial) { throw new Error('该设备未关联 ADB。'); }
 		const pkg = await pickTargetPackage(a, dev);
@@ -757,6 +787,7 @@ export function registerAutoLua2Commands(): void {
 
 	reg('autolua2.device.installApk', '安装 APK 到设备 (ADB)', async (a, arg) => {
 		const service = a.get(IAutoLua2WorkbenchService);
+		await service.assertWorkspaceTrusted('安装 APK 到设备');
 		const dev = await pickDevice(a, arg);
 		if (!dev?.adbSerial) { throw new Error('该设备未关联 ADB。'); }
 		const repo = await service.backend.resolveEngineRepoPath(service.getActiveProject()?.rootPath);
@@ -766,6 +797,7 @@ export function registerAutoLua2Commands(): void {
 			openLabel: '安装到设备',
 		});
 		if (!picked?.[0]) { return; }
+		await service.allowUserSelectedPaths([picked[0].fsPath]);
 		await a.get(IProgressService).withProgress({ location: ProgressLocation.Notification, title: `正在安装 ${baseNameFsPath(picked[0].fsPath)}...` }, async () => {
 			const out = await service.backend.installApk(dev.adbSerial!, picked[0].fsPath);
 			service.logInfo(`APK 安装结果 [${dev.name}]: ${out}`);
@@ -776,6 +808,7 @@ export function registerAutoLua2Commands(): void {
 
 	reg('autolua2.device.toggleLogcat', '开启/停止设备 Logcat 日志', async (a, arg) => {
 		const service = a.get(IAutoLua2WorkbenchService);
+		await service.assertWorkspaceTrusted('开启/停止设备 Logcat 日志');
 		const dev = await pickDevice(a, arg);
 		if (!dev?.adbSerial) { throw new Error('该设备未关联 ADB。'); }
 		const res = await service.backend.toggleLogcat(dev.adbSerial);
@@ -795,6 +828,8 @@ export function registerAutoLua2Commands(): void {
 			a.get(INotificationService).info(`已断开 [${dev.name}] 的 UI 热重载会话。`);
 			return;
 		}
+		await service.assertWorkspaceTrusted('连接 UI 热重载调试');
+		if (!(await service.confirmDeviceConnection(dev))) { return; }
 		await a.get(IProgressService).withProgress({ location: ProgressLocation.Notification, title: `正在连接 [${dev.name}] UI 热重载...` }, async () => {
 			await service.backend.connectUiDebug(dev.id);
 		});
@@ -803,11 +838,13 @@ export function registerAutoLua2Commands(): void {
 
 	reg('autolua2.device.reloadUi', '推送并热重载 UI 界面', async (a, arg) => {
 		const service = a.get(IAutoLua2WorkbenchService);
+		await service.assertWorkspaceTrusted('推送并热重载 UI 界面');
 		const dev = await pickDevice(a, arg);
 		if (!dev) { return; }
 		const proj = await pickProject(a);
 		if (!proj) { return; }
 		if (!dev.uiDebugConnected) {
+			if (!(await service.confirmDeviceConnection(dev))) { return; }
 			await service.backend.connectUiDebug(dev.id);
 		}
 		await service.backend.reloadUi(dev.id, proj.rootPath);
@@ -816,6 +853,7 @@ export function registerAutoLua2Commands(): void {
 
 	reg('autolua2.device.listRemoteProjects', '查看设备已部署项目 (ADB)', async (a, arg) => {
 		const service = a.get(IAutoLua2WorkbenchService);
+		await service.assertWorkspaceTrusted('查看设备已部署项目');
 		const dev = await pickDevice(a, arg);
 		if (!dev?.adbSerial) { throw new Error('该设备未关联 ADB。'); }
 		const list = await service.backend.listRemoteProjects(dev.adbSerial);
@@ -835,6 +873,7 @@ export function registerAutoLua2Commands(): void {
 
 	reg('autolua2.device.pullConfig', '拉取设备 res/config.json', async (a, arg) => {
 		const service = a.get(IAutoLua2WorkbenchService);
+		await service.assertWorkspaceTrusted('拉取设备配置');
 		const dev = await pickDevice(a, arg);
 		if (!dev?.adbSerial) { throw new Error('该设备未关联 ADB。'); }
 		const remotes = await service.backend.listRemoteProjects(dev.adbSerial);
@@ -851,6 +890,7 @@ export function registerAutoLua2Commands(): void {
 			filters: [{ name: 'JSON', extensions: ['json'] }],
 		});
 		if (!saveUri) { return; }
+		await service.allowUserSelectedPaths([saveUri.fsPath]);
 		await service.backend.pullFile(dev.adbSerial, `${picked.entry.remotePath}/res/config.json`, saveUri.fsPath);
 		a.get(INotificationService).info(`已拉取配置到: ${saveUri.fsPath}`);
 	}, { icon: Codicon.cloudDownload });
@@ -858,6 +898,7 @@ export function registerAutoLua2Commands(): void {
 	// ==================== Script Run / Debug / Deploy ====================
 	reg('autolua2.script.runProject', '运行当前项目', async (a, arg) => {
 		const service = a.get(IAutoLua2WorkbenchService);
+		await service.assertWorkspaceTrusted('运行项目脚本');
 		const proj = await pickProject(a, arg);
 		if (!proj) { return; }
 		await service.setActiveProject(proj.id);
@@ -912,6 +953,7 @@ export function registerAutoLua2Commands(): void {
 
 	reg('autolua2.script.debugProject', '调试当前项目 (支持断点)', async (a, arg) => {
 		const service = a.get(IAutoLua2WorkbenchService);
+		await service.assertWorkspaceTrusted('调试项目脚本');
 		const proj = await pickProject(a, arg);
 		if (!proj) { return; }
 		await service.setActiveProject(proj.id);
@@ -936,6 +978,7 @@ export function registerAutoLua2Commands(): void {
 
 	reg('autolua2.script.runFile', '运行当前 Lua 文件', async a => {
 		const service = a.get(IAutoLua2WorkbenchService);
+		await service.assertWorkspaceTrusted('运行 Lua 文件');
 		const editor = service.getLastLuaEditor();
 		if (!editor?.hasModel()) { throw new Error('请先打开一个 Lua 文件。'); }
 		const dev = await pickDevice(a);
@@ -960,6 +1003,7 @@ export function registerAutoLua2Commands(): void {
 
 	reg('autolua2.script.runSelection', '运行选中代码片段', async a => {
 		const service = a.get(IAutoLua2WorkbenchService);
+		await service.assertWorkspaceTrusted('运行选中 Lua 代码');
 		const ctrl = a.get(IEditorService).activeTextEditorControl;
 		if (!isCodeEditor(ctrl) || !ctrl.hasModel()) { throw new Error('请先在编辑器中选中 Lua 代码。'); }
 		const sel = ctrl.getSelection();
@@ -1026,6 +1070,7 @@ export function registerAutoLua2Commands(): void {
 			throw new Error('热推更新到独立 App 需要设备关联 ADB 序列号（请通过 USB 或无线 ADB 连接）。');
 		}
 		const pkgId = resolveProjectPackageId(proj.packageJson);
+		await service.assertWorkspaceTrusted('热推更新到独立 App');
 		await a.get(IProgressService).withProgress(
 			{ location: ProgressLocation.Notification, title: `正在热推 ${proj.name} → ${dev.name} (${pkgId})...` },
 			async () => {
@@ -1048,6 +1093,7 @@ export function registerAutoLua2Commands(): void {
 		if (!proj) { return; }
 		const devices = service.getDevices().filter(d => Boolean(d.adbSerial));
 		if (devices.length === 0) { throw new Error('没有可用的 ADB 设备。'); }
+		await service.assertWorkspaceTrusted('批量热推到独立 App');
 		const pickedDevs = await qp.pick(
 			devices.map(d => ({ label: d.name, description: d.adbSerial ?? 'ADB', device: d, picked: true })),
 			{ canPickMany: true, placeHolder: `选择要批量热推 ${proj.name} 的 ADB 设备` }
@@ -1076,6 +1122,7 @@ export function registerAutoLua2Commands(): void {
 
 	reg('autolua2.script.runBatch', '批量运行 (已连接设备)', async (a, arg) => {
 		const service = a.get(IAutoLua2WorkbenchService);
+		await service.assertWorkspaceTrusted('批量运行项目脚本');
 		const proj = await pickProject(a, arg);
 		if (!proj) { return; }
 		await service.setActiveProject(proj.id);
@@ -1127,6 +1174,13 @@ export function registerAutoLua2Commands(): void {
 		});
 	}, { icon: Codicon.deviceCamera });
 
+	reg('autolua2.colorAssistant.openOcr', '打开 OCR 测试 (MNN PP-OCRv6-tiny)', async (a, arg) => {
+		await a.get(IAutoLua2WorkbenchService).openColorAssistant({
+			deviceId: isDeviceArg(arg) ? arg.id : undefined,
+			initialTab: 'ocr',
+		});
+	}, { icon: Codicon.search });
+
 	reg('autolua2.colorAssistant.previewSelection', '在图色助手中预览选中图色代码', async a => {
 		const ctrl = a.get(IEditorService).activeTextEditorControl;
 		if (!isCodeEditor(ctrl) || !ctrl.hasModel()) { throw new Error('请先选中图色代码。'); }
@@ -1162,6 +1216,7 @@ export function registerAutoLua2Commands(): void {
 			throw new Error('增量同步 res/ 需要设备关联 ADB 序列号。');
 		}
 		const pkgId = resolveProjectPackageId(proj.packageJson);
+		await service.assertWorkspaceTrusted('增量同步 res/ 资源');
 		await a.get(IProgressService).withProgress(
 			{ location: ProgressLocation.Notification, title: `正在增量同步 ${proj.name}/res → ${dev.name}...` },
 			async () => {
@@ -1173,6 +1228,7 @@ export function registerAutoLua2Commands(): void {
 
 	reg('autolua2.device.activateShell', '通过 ADB Shell (UID 2000) 免 Root 激活引擎', async (a, arg) => {
 		const service = a.get(IAutoLua2WorkbenchService);
+		await service.assertWorkspaceTrusted('通过 ADB Shell 激活引擎');
 		const dev = await pickDevice(a, arg);
 		if (!dev?.adbSerial) { throw new Error('免 Root ADB Shell 激活需要设备关联 ADB 序列号。'); }
 		const pkg = await pickTargetPackage(a, dev);
@@ -1192,7 +1248,4 @@ export function registerAutoLua2Commands(): void {
 	reg('autolua2.logs.show', '打开 AutoLua2 输出日志', a => {
 		a.get(IAutoLua2WorkbenchService).showLogs(false);
 	}, { icon: Codicon.terminal, menu: [{ id: MenuId.ViewTitle, when: viewControl, group: 'navigation', order: 2 }] });
-
-	// Suppress unused URI import
-	void URI;
 }

@@ -71,6 +71,7 @@ export type CodeFormat =
   | 'autolua2-getColorCount'
   | 'lazyman-table'
   | 'autolua2-ocr'
+  | 'autolua2-ocr-line'
   | 'autolua2-findImage'
   | 'sgh-cmpcolor'
   | 'sgh-dm-find'

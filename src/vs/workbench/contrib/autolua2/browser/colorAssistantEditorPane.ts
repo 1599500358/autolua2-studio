@@ -6,15 +6,19 @@
 import './media/autoLua2.css';
 import { $, Dimension, addDisposableListener, append, clearNode } from '../../../../base/browser/dom.js';
 import { Action, IAction, Separator } from '../../../../base/common/actions.js';
+import { IntervalTimer } from '../../../../base/common/async.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
+import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { IClipboardService } from '../../../../platform/clipboard/common/clipboardService.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IContextMenuService } from '../../../../platform/contextview/browser/contextView.js';
 import { IDialogService, IFileDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
+import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
+import { luaQuote } from '../../../../platform/autolua2/common/luaString.js';
 import { EditorPane } from '../../../browser/parts/editor/editorPane.js';
 import { IEditorOpenContext } from '../../../common/editor.js';
 import { IEditorGroup } from '../../../services/editor/common/editorGroupsService.js';
@@ -72,17 +76,20 @@ import {
 	SavedFeatureEntry,
 	SghDiyFormatConfig,
 } from '../common/visionTypes.js';
-import { IAutoLua2WorkbenchService, baseNameFsPath, joinFsPath, toFileUri } from './autoLua2Service.js';
+import { errorMessage } from './autoLua2DomHelpers.js';
+import { IAutoLua2WorkbenchService, IRemoteMatchTestResult, baseNameFsPath, joinFsPath, toFileUri } from './autoLua2Service.js';
 import { ColorAssistantEditorInput, IColorAssistantOpenRequest } from './colorAssistantEditorInput.js';
 
 interface LoadedImage {
 	id: string;
 	name: string;
-	dataUrl: string;
+	/** Lazily generated small thumbnail data URL for the filmstrip (never stores full-res dataUrl). */
+	thumbUrl?: string;
 	width: number;
 	height: number;
 	canvas: HTMLCanvasElement;
-	rgba: RgbaImage;
+	/** Lazily extracted RGBA pixel buffer; cached only for the active image to bound memory usage. */
+	rgba?: RgbaImage;
 }
 
 type ToolKind = 'pick' | 'rect' | 'crop' | 'pan' | 'remote';
@@ -106,6 +113,9 @@ interface DragState {
 
 const PREFS_STORAGE_KEY = 'autolua2.colorAssistant.sghPrefs';
 const MAX_HISTORY = 20;
+const MAX_HISTORY_BYTES = 128 * 1024 * 1024;
+const THUMB_MAX_W = 164;
+const THUMB_MAX_H = 88;
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 32;
 const LOUPE_CELLS = 15;
@@ -123,7 +133,7 @@ const STABILITY_STYLE: Record<0 | 1 | 2, { color: string; label: string; tip: st
 const VALID_FORMATS = new Set<CodeFormat>([
 	'autolua2-findFeature', 'autolua2-findFeature-tap', 'autolua2-isFeature',
 	'autolua2-findColor', 'autolua2-isColor', 'autolua2-getColorCount',
-	'lazyman-table', 'autolua2-ocr', 'autolua2-findImage',
+	'lazyman-table', 'autolua2-ocr', 'autolua2-ocr-line', 'autolua2-findImage',
 	'sgh-cmpcolor', 'sgh-dm-find', 'sgh-aj-find', 'sgh-aj-cmp',
 	'sgh-cd-find', 'sgh-cd-cmp', 'sgh-autojs-find', 'sgh-ec-find',
 	'sgh-diy', 'sgh-anchors-cmp', 'sgh-anchors-str',
@@ -135,7 +145,7 @@ const SAMPLE_DIY_POINTS: ColorPoint[] = [
 ];
 
 function isRectOnlyFormat(fmt: CodeFormat): boolean {
-	return fmt === 'autolua2-ocr' || fmt === 'autolua2-findImage' || fmt === 'coords-only' || fmt === 'custom';
+	return fmt === 'autolua2-ocr' || fmt === 'autolua2-ocr-line' || fmt === 'autolua2-findImage' || fmt === 'coords-only' || fmt === 'custom';
 }
 
 function normalizeRect(r: Rect): Rect {
@@ -254,8 +264,8 @@ export class ColorAssistantEditorPane extends EditorPane {
 
 	// Right inspector (SGH Panel_3)
 	private rightPanel!: HTMLElement;
-	private readonly tabBtns = new Map<'pick' | 'test' | 'library', HTMLButtonElement>();
-	private readonly tabBodies = new Map<'pick' | 'test' | 'library', HTMLElement>();
+	private readonly tabBtns = new Map<'pick' | 'test' | 'ocr' | 'library', HTMLButtonElement>();
+	private readonly tabBodies = new Map<'pick' | 'test' | 'ocr' | 'library', HTMLElement>();
 	private ptCountTab!: HTMLSpanElement;
 	private libCount!: HTMLSpanElement;
 	private featNameInput!: HTMLInputElement;
@@ -286,6 +296,20 @@ export class ColorAssistantEditorPane extends EditorPane {
 	private templateNameInput!: HTMLInputElement;
 	private templateThumb!: HTMLImageElement;
 	private remoteResult!: HTMLElement;
+
+	// OCR test tab (MNN PP-OCRv6-tiny)
+	private ocrRoiLabel!: HTMLSpanElement;
+	private ocrModeSelect!: HTMLSelectElement;
+	private ocrTabPadInput!: HTMLInputElement;
+	private ocrTabSmartPadCheck!: HTMLInputElement;
+	private ocrTabPadColorInput!: HTMLInputElement;
+	private ocrAssertInput!: HTMLInputElement;
+	private ocrAssertBadge!: HTMLSpanElement;
+	private btnOcrCanvas!: HTMLButtonElement;
+	private btnOcrLive!: HTMLButtonElement;
+	private ocrStatusEl!: HTMLElement;
+	private ocrJoinedOutput!: HTMLTextAreaElement;
+	private ocrBoxList!: HTMLElement;
 
 	// Library tab
 	private libSearch!: HTMLInputElement;
@@ -333,7 +357,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 	private gridForced = false;
 	private showPoints = true;
 	private hidePointsForMatchResult = false;
-	private activeTab: 'pick' | 'test' | 'library' = 'pick';
+	private activeTab: 'pick' | 'test' | 'ocr' | 'library' = 'pick';
 	private tool: ToolKind = 'pick';
 	private spaceHeld = false;
 	private zoom = 1;
@@ -357,10 +381,15 @@ export class ColorAssistantEditorPane extends EditorPane {
 	private featureLibrary: SavedFeatureEntry[] = [];
 	private cursor: { x: number; y: number } | null = null;
 	private lastClientPos: { x: number; y: number } | null = null;
-	private autoRefreshTimer: number | null = null;
+	private readonly autoRefreshTimer = this._register(new IntervalTimer());
+	private readonly filmstripDisposables = this._register(new DisposableStore());
+	private autoRefreshMs = 0;
+	private editorVisible = true;
 	private liveMirrorActive = false;
 	private liveMirrorToken = 0;
 	private remoteOcrBoxes: Array<{ label: string; x: number; y: number; w: number; h: number }> = [];
+	private highlightedOcrIdx = -1;
+	private ocrRunning = false;
 	private remoteImageHit: { x: number; y: number; w: number; h: number } | null = null;
 	private toastTimer: number | null = null;
 	private targetDeviceId: string | undefined;
@@ -385,6 +414,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 		@IContextMenuService private readonly contextMenuService: IContextMenuService,
 		@IFileDialogService private readonly fileDialogService: IFileDialogService,
 		@IDialogService private readonly dialogService: IDialogService,
+		@INotificationService private readonly notificationService: INotificationService,
 	) {
 		super(ColorAssistantEditorPane.ID, group, telemetryService, themeService, storageService);
 		this.prefStorage = storageService;
@@ -511,6 +541,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 		append(left, mkBtn('保存', '.al2-ca-lbtn', '保存当前完整截图为 PNG')).addEventListener('click', () => void this.saveActiveImage());
 		append(left, mkBtn('右转', '.al2-ca-lbtn', '顺时针旋转 90° (R)')).addEventListener('click', () => { this.rotateActiveImage90(); this.focusCanvas(); });
 		append(left, mkBtn('测试', '.al2-ca-lbtn', '在当前图像上执行匹配测试 (T)')).addEventListener('click', () => this.runLocalTest(false));
+		append(left, mkBtn('OCR', '.al2-ca-lbtn', '打开 MNN PP-OCRv6-tiny OCR 测试面板')).addEventListener('click', () => { this.switchTab('ocr'); this.updateOcrRoiLabel(); });
 
 		// Similarity (SGH 100/95/90/85/80 preset + exact 0..1 numeric)
 		const simField = append(left, $('.al2-ca-field'));
@@ -549,6 +580,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 			['autolua2-getColorCount', 'AutoLua2 颜色计数'],
 			['lazyman-table', '懒人精灵找色表'],
 			['autolua2-ocr', 'AutoLua2 OCR 识别'],
+			['autolua2-ocr-line', 'AutoLua2 极速单行 OCR'],
 			['autolua2-findImage', 'AutoLua2 找图'],
 		]);
 		addGroup('ScriptGraphicHelper 格式', [
@@ -772,15 +804,15 @@ export class ColorAssistantEditorPane extends EditorPane {
 	private buildRightPanel(ws: HTMLElement): void {
 		this.rightPanel = append(ws, $('.al2-ca-right'));
 		const tabs = append(this.rightPanel, $('.al2-ca-tabs'));
-		const addTab = (id: 'pick' | 'test' | 'library', label: string) => {
+		const addTab = (id: 'pick' | 'test' | 'ocr' | 'library', label: string) => {
 			const b = append(tabs, $(`button.al2-ca-tab${id === 'pick' ? '.active' : ''}`)) as HTMLButtonElement;
 			if (id === 'pick') {
-				append(b, $('span')).textContent = `${label} (`;
+				append(b, $('span')).textContent = `${label}(`;
 				this.ptCountTab = append(b, $('span')) as HTMLSpanElement;
 				this.ptCountTab.textContent = '0';
 				append(b, $('span')).textContent = ')';
 			} else if (id === 'library') {
-				append(b, $('span')).textContent = `${label} (`;
+				append(b, $('span')).textContent = `${label}(`;
 				this.libCount = append(b, $('span')) as HTMLSpanElement;
 				this.libCount.textContent = '0';
 				append(b, $('span')).textContent = ')';
@@ -794,8 +826,9 @@ export class ColorAssistantEditorPane extends EditorPane {
 			return body;
 		};
 
-		this.buildPickTab(addTab('pick', '取色列表'));
-		this.buildTestTab(addTab('test', '测试与解析'));
+		this.buildPickTab(addTab('pick', '取色'));
+		this.buildTestTab(addTab('test', '测试解析'));
+		this.buildOcrTab(addTab('ocr', 'OCR 测试'));
 		this.buildLibraryTab(addTab('library', '特征库'));
 	}
 
@@ -915,6 +948,82 @@ export class ColorAssistantEditorPane extends EditorPane {
 		this.templateThumb = append(tplRow, $('img.al2-ca-tpl-thumb.hidden', { alt: 'tpl' })) as HTMLImageElement;
 		this.remoteResult = append(c4, $('.al2-muted'));
 		this.remoteResult.textContent = '需要已连接设备且脚本处于空闲状态。';
+	}
+
+	private buildOcrTab(body: HTMLElement): void {
+		const c1 = append(body, $('.al2-card'));
+		const h1 = append(c1, $('.al2-row.between'));
+		append(h1, $('strong')).textContent = 'MNN PP-OCRv6-tiny 测试';
+		this.ocrRoiLabel = append(h1, $('span.al2-ocr-roi.al2-mono')) as HTMLSpanElement;
+		this.ocrRoiLabel.textContent = 'ROI: 全屏';
+
+		const modeRow = append(c1, $('.al2-row'));
+		append(modeRow, $('span.al2-muted')).textContent = '模式:';
+		this.ocrModeSelect = append(modeRow, $('select.al2-inp.al2-flex1', { title: '完整模式先检测文本框再识别；极速单行跳过 DBNet 检测，适合紧贴文字的小区域' })) as HTMLSelectElement;
+		append(this.ocrModeSelect, mkOpt('full', '完整检测+识别 (det+rec)'));
+		append(this.ocrModeSelect, mkOpt('line', '极速单行 (rec-only · 跳过检测)'));
+
+		const padRow = append(c1, $('.al2-row.wrap'));
+		append(padRow, $('span.al2-muted')).textContent = '补边(px):';
+		this.ocrTabPadInput = append(padRow, $('input.al2-inp.al2-ca-mini-inp', { type: 'number', min: '0', max: '128', value: '16', title: '小区域建议 16px 防贴边截字；整屏识别可设 0' })) as HTMLInputElement;
+		this.ocrTabPadInput.style.width = '48px';
+		const smartLbl = append(padRow, $('label.al2-row', { title: '传 -1,-1,-1 自动取裁剪图四角主色补边，适配深色/彩色游戏 UI' }));
+		this.ocrTabSmartPadCheck = append(smartLbl, $('input', { type: 'checkbox' })) as HTMLInputElement;
+		this.ocrTabSmartPadCheck.checked = true;
+		append(smartLbl, $('span.al2-muted')).textContent = '智能四角底色';
+		this.ocrTabPadColorInput = append(padRow, $('input', { type: 'color', value: '#ffffff', title: '自定义补边填充色（取消勾选智能底色后生效）' })) as HTMLInputElement;
+		this.ocrTabPadColorInput.disabled = true;
+		this.ocrTabSmartPadCheck.addEventListener('change', () => {
+			this.ocrTabPadColorInput.disabled = this.ocrTabSmartPadCheck.checked;
+		});
+
+		const assertRow = append(c1, $('.al2-row'));
+		append(assertRow, $('span.al2-muted')).textContent = '关键词:';
+		this.ocrAssertInput = append(assertRow, $('input.al2-inp.al2-flex1', { type: 'text', placeholder: '可选断言（支持 | 分隔多关键词，如 师门|完成）' })) as HTMLInputElement;
+		this.ocrAssertBadge = append(assertRow, $('span.al2-ocr-assert-badge.hidden')) as HTMLSpanElement;
+		this.ocrAssertInput.addEventListener('input', () => {
+			this.refreshOcrAssertionUi();
+			this.scheduleRender();
+		});
+
+		const actRow = append(c1, $('.al2-row.wrap'));
+		this.btnOcrCanvas = append(actRow, mkBtn('识别当前画布', '.primary.xs', '裁剪当前画布 ROI 发送至设备执行真实 MNN 推理（支持历史截图与本地导入图）'));
+		this.btnOcrCanvas.addEventListener('click', () => void this.runOcrTabTest('canvas'));
+		this.btnOcrLive = append(actRow, mkBtn('识别真机实时', '.xs', '直接在已连接设备上实时截屏并执行 OCR'));
+		this.btnOcrLive.addEventListener('click', () => void this.runOcrTabTest('live'));
+		append(actRow, mkBtn('框选 ROI', '.xs', '切换到框选工具在画布上拖出识别区域 (W)')).addEventListener('click', () => {
+			this.setTool('rect');
+			this.focusCanvas();
+		});
+		append(actRow, mkBtn('清空', '.xs', '清空 OCR 识别框与结果')).addEventListener('click', () => this.clearOcrTest());
+
+		const c2 = append(body, $('.al2-card'));
+		const h2 = append(c2, $('.al2-row.between'));
+		append(h2, $('strong')).textContent = '识别结果';
+		const c2Acts = append(h2, $('.al2-row'));
+		append(c2Acts, mkBtn('复制全文', '.xs')).addEventListener('click', () => {
+			const txt = this.ocrJoinedOutput.value.trim();
+			if (!txt) { this.showToast('当前没有可复制的识别文本', 'warn'); return; }
+			void this.copyText(txt, '已复制 OCR 识别全文');
+		});
+		append(c2Acts, mkBtn('生成 Lua 代码', '.xs.primary', '同步左侧格式为当前 OCR 模式并生成可运行 Lua 代码')).addEventListener('click', () => {
+			const fmt: CodeFormat = this.ocrModeSelect.value === 'line' ? 'autolua2-ocr-line' : 'autolua2-ocr';
+			this.formatSelect.value = fmt;
+			this.prefs.format = fmt;
+			this.savePrefs();
+			this.syncColumnVisibility();
+			this.generateCodeNow();
+			this.showToast(`已生成 ${fmt === 'autolua2-ocr-line' ? '极速单行 OCR' : '完整 OCR'} Lua 代码`);
+		});
+		this.ocrStatusEl = append(c2, $('.al2-muted.al2-ocr-meta'));
+		this.ocrStatusEl.textContent = '在画布上框选区域后，点击「识别当前画布」或「识别真机实时」（需连接新版 MNN Agent）。';
+		this.ocrJoinedOutput = append(c2, $('textarea.al2-code-box.al2-mono', { rows: '3', readonly: 'true', placeholder: '识别合并后的文本将显示在此处...' })) as HTMLTextAreaElement;
+
+		const c3 = append(body, $('.al2-card'));
+		append(c3, $('strong')).textContent = '分段明细（悬停联动高亮 · 双击居中）';
+		this.ocrBoxList = append(c3, $('.al2-ocr-list'));
+		const empty = append(this.ocrBoxList, $('.al2-muted'));
+		empty.textContent = '尚未执行 OCR 识别。';
 	}
 
 	private buildLibraryTab(body: HTMLElement): void {
@@ -1313,15 +1422,9 @@ export class ColorAssistantEditorPane extends EditorPane {
 		}));
 		this._register(addDisposableListener(this.btnCapture, 'click', () => void this.captureScreenshot()));
 		this._register(addDisposableListener(this.autoRefreshSelect, 'change', () => {
-			if (this.autoRefreshTimer !== null) {
-				this.window.clearInterval(this.autoRefreshTimer);
-				this.autoRefreshTimer = null;
-			}
 			const ms = Number.parseInt(this.autoRefreshSelect.value, 10);
-			if (ms >= 500) {
-				this.autoRefreshTimer = this.window.setInterval(() => void this.captureScreenshot(), ms);
-				void this.captureScreenshot();
-			}
+			this.autoRefreshMs = Number.isFinite(ms) && ms >= 500 ? ms : 0;
+			this.syncAutoRefreshTimer(true);
 		}));
 		this._register(addDisposableListener(this.btnGrid, 'click', () => { this.toggleGrid(); this.focusCanvas(); }));
 		this._register(addDisposableListener(this.btnMask, 'click', () => { this.toggleMask(); this.focusCanvas(); }));
@@ -1577,6 +1680,8 @@ export class ColorAssistantEditorPane extends EditorPane {
 		if (req.parseSnippet) {
 			this.switchTab('test');
 			this.runParseSnippet(req.parseSnippet);
+		} else if (req.initialTab) {
+			this.switchTab(req.initialTab);
 		}
 	}
 
@@ -1695,10 +1800,13 @@ export class ColorAssistantEditorPane extends EditorPane {
 		return this.points[0]?.devHeight ?? this.getActiveImage()?.height ?? 0;
 	}
 
-	private switchTab(tab: 'pick' | 'test' | 'library'): void {
+	private switchTab(tab: 'pick' | 'test' | 'ocr' | 'library'): void {
 		this.activeTab = tab;
 		for (const [k, b] of this.tabBtns) { b.classList.toggle('active', k === tab); }
 		for (const [k, el] of this.tabBodies) { el.classList.toggle('active', k === tab); }
+		if (tab === 'ocr') {
+			this.updateOcrRoiLabel();
+		}
 		this.scheduleRender();
 	}
 
@@ -1707,6 +1815,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 		this.lastMatchFromTest = false;
 		this.lastMatchFormat = undefined;
 		this.remoteOcrBoxes = [];
+		this.highlightedOcrIdx = -1;
 		this.remoteImageHit = null;
 		if (this.hidePointsForMatchResult) {
 			this.hidePointsForMatchResult = false;
@@ -1789,11 +1898,116 @@ export class ColorAssistantEditorPane extends EditorPane {
 	private getOrder(): FindOrder { const n = Number.parseInt(this.orderSelect.value, 10); return n >= 0 && n <= 7 ? (n as FindOrder) : FindOrder.LEFT_RIGHT_UP_DOWN; }
 	private getFormat(): CodeFormat { return this.formatSelect.value as CodeFormat; }
 
+	private syncAutoRefreshTimer(captureImmediately = false): void {
+		this.autoRefreshTimer.cancel();
+		if (this.autoRefreshMs >= 500 && this.editorVisible && !this.liveMirrorActive) {
+			this.autoRefreshTimer.cancelAndSet(() => void this.captureScreenshot(), this.autoRefreshMs);
+			if (captureImmediately) {
+				void this.captureScreenshot();
+			}
+		}
+	}
+
+	private releaseImageBuffers(img: LoadedImage): void {
+		img.rgba = undefined;
+		img.thumbUrl = undefined;
+		img.canvas.width = 0;
+		img.canvas.height = 0;
+	}
+
+	private evictInactiveRgba(): void {
+		for (const item of this.images) {
+			if (item.id !== this.activeImageId) {
+				item.rgba = undefined;
+			}
+		}
+	}
+
+	private estimateImageBytes(img: LoadedImage): number {
+		return img.width * img.height * 4;
+	}
+
+	private pruneImageHistory(): boolean {
+		let evicted = false;
+		let totalBytes = 0;
+		for (const item of this.images) {
+			totalBytes += this.estimateImageBytes(item);
+		}
+		while (this.images.length > 1 && (this.images.length > MAX_HISTORY || totalBytes > MAX_HISTORY_BYTES)) {
+			let evictIdx = this.images.length - 1;
+			while (evictIdx > 0 && this.images[evictIdx].id === this.activeImageId) {
+				evictIdx--;
+			}
+			if (this.images[evictIdx].id === this.activeImageId) {
+				break;
+			}
+			const [rem] = this.images.splice(evictIdx, 1);
+			totalBytes -= this.estimateImageBytes(rem);
+			evicted = true;
+			if (this.diffImageId === rem.id) {
+				this.diffImageId = '';
+				this.diffCache = null;
+			}
+			this.releaseImageBuffers(rem);
+		}
+		return evicted;
+	}
+
+	private getThumbUrl(img: LoadedImage): string {
+		if (img.thumbUrl) {
+			return img.thumbUrl;
+		}
+		const scale = Math.min(1, THUMB_MAX_W / Math.max(1, img.width), THUMB_MAX_H / Math.max(1, img.height));
+		const tw = Math.max(1, Math.round(img.width * scale));
+		const th = Math.max(1, Math.round(img.height * scale));
+		const tc = makeOffscreen(this.window.document, tw, th);
+		const tctx = tc.getContext('2d');
+		if (tctx) {
+			tctx.drawImage(img.canvas, 0, 0, tw, th);
+			img.thumbUrl = tc.toDataURL('image/jpeg', 0.72);
+		} else {
+			img.thumbUrl = '';
+		}
+		tc.width = 0;
+		tc.height = 0;
+		return img.thumbUrl;
+	}
+
+	/** Lazily extracts RGBA data; caches it only on the currently active image to cap RAM. */
+	private getImageRgba(img: LoadedImage): RgbaImage {
+		if (img.rgba) {
+			return img.rgba;
+		}
+		const ctx = img.canvas.getContext('2d', { willReadFrequently: true })!;
+		const rgba: RgbaImage = {
+			width: img.width,
+			height: img.height,
+			data: ctx.getImageData(0, 0, img.width, img.height).data,
+		};
+		if (img.id === this.activeImageId) {
+			img.rgba = rgba;
+		}
+		return rgba;
+	}
+
 	private readPixel(img: LoadedImage, x: number, y: number): [number, number, number] {
 		const cx = Math.max(0, Math.min(img.width - 1, x));
 		const cy = Math.max(0, Math.min(img.height - 1, y));
+		if (img.rgba) {
+			const idx = (cy * img.width + cx) * 4;
+			return [img.rgba.data[idx], img.rgba.data[idx + 1], img.rgba.data[idx + 2]];
+		}
+		// Avoid full-frame getImageData during live mirror or when probing an inactive diff image.
+		if (this.liveMirrorActive || img.id !== this.activeImageId) {
+			const ctx = img.canvas.getContext('2d', { willReadFrequently: true });
+			if (ctx) {
+				const d = ctx.getImageData(cx, cy, 1, 1).data;
+				return [d[0], d[1], d[2]];
+			}
+		}
+		const rgba = this.getImageRgba(img);
 		const idx = (cy * img.width + cx) * 4;
-		return [img.rgba.data[idx], img.rgba.data[idx + 1], img.rgba.data[idx + 2]];
+		return [rgba.data[idx], rgba.data[idx + 1], rgba.data[idx + 2]];
 	}
 
 	private screenToImage(clientX: number, clientY: number) {
@@ -1893,6 +2107,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 			? `手动锁定范围: ${w} × ${h} px（去掉 m, 恢复自动）`
 			: `自动范围 (±${this.prefs.autoRangePad}px): ${w} × ${h} px`;
 		this.btnRangeAuto.classList.toggle('active', !this.rangeManual);
+		this.updateOcrRoiLabel();
 	}
 
 	private syncRangeInput(preserveEmpty = false): void {
@@ -2203,7 +2418,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 			const key = `${img.id}|${diffImg.id}|${this.diffTol}`;
 			if (this.diffCache?.key !== key) {
 				try {
-					const { overlay } = diffImages(img.rgba, diffImg.rgba, this.diffTol);
+					const { overlay } = diffImages(this.getImageRgba(img), this.getImageRgba(diffImg), this.diffTol);
 					this.diffCache = { key, canvas: makeOffscreen(this.window.document, img.width, img.height, overlay) };
 				} catch (err) {
 					this.showToast((err as Error).message, 'warn');
@@ -2229,7 +2444,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 				const key = `${img.id}|${desc}|${maskSim}`;
 				if (this.maskCache?.key !== key) {
 					try {
-						const overlay = buildColorMaskOverlay(img.rgba, desc, maskSim);
+						const overlay = buildColorMaskOverlay(this.getImageRgba(img), desc, maskSim);
 						this.maskCache = { key, canvas: makeOffscreen(this.window.document, img.width, img.height, overlay) };
 					} catch {
 						this.maskCache = null;
@@ -2401,23 +2616,26 @@ export class ColorAssistantEditorPane extends EditorPane {
 			ctx.save();
 			ctx.font = '11px "Microsoft YaHei", sans-serif';
 			ctx.textBaseline = 'bottom';
-			for (const box of this.remoteOcrBoxes) {
+			this.remoteOcrBoxes.forEach((box, idx) => {
 				const tl = this.imageToScreen(box.x, box.y);
 				const br = this.imageToScreen(box.x + box.w, box.y + box.h);
-				ctx.strokeStyle = '#06b6d4';
-				ctx.lineWidth = 1.8;
+				const isHl = idx === this.highlightedOcrIdx;
+				const isHit = this.matchesOcrAssertion(box.label);
+				ctx.strokeStyle = isHl ? '#f59e0b' : isHit ? '#10b981' : '#06b6d4';
+				ctx.lineWidth = isHl ? 2.6 : isHit ? 2.2 : 1.8;
 				ctx.strokeRect(tl.x, tl.y, Math.max(2, br.x - tl.x), Math.max(2, br.y - tl.y));
-				ctx.fillStyle = 'rgba(6,182,212,0.12)';
+				ctx.fillStyle = isHl ? 'rgba(245,158,11,0.22)' : isHit ? 'rgba(16,185,129,0.18)' : 'rgba(6,182,212,0.12)';
 				ctx.fillRect(tl.x, tl.y, Math.max(2, br.x - tl.x), Math.max(2, br.y - tl.y));
 				if (box.label) {
-					const tw = ctx.measureText(box.label).width;
+					const tagText = `#${idx + 1} ${box.label}`;
+					const tw = ctx.measureText(tagText).width;
 					const ly = Math.max(15, tl.y - 2);
-					ctx.fillStyle = 'rgba(8,51,68,0.88)';
+					ctx.fillStyle = isHl ? 'rgba(120,53,15,0.92)' : isHit ? 'rgba(6,78,59,0.90)' : 'rgba(8,51,68,0.88)';
 					ctx.fillRect(tl.x, ly - 14, tw + 8, 15);
-					ctx.fillStyle = '#67e8f9';
-					ctx.fillText(box.label, tl.x + 4, ly - 1);
+					ctx.fillStyle = isHl ? '#fde68a' : isHit ? '#6ee7b7' : '#67e8f9';
+					ctx.fillText(tagText, tl.x + 4, ly - 1);
 				}
-			}
+			});
 			ctx.restore();
 		}
 
@@ -2579,7 +2797,23 @@ export class ColorAssistantEditorPane extends EditorPane {
 		this.loupe.style.left = `${Math.round(lx)}px`;
 		this.loupe.style.top = `${Math.round(ly)}px`;
 
-		// Render SGH 241x241 15x15 grid with rgb(75,75,75) 1px borders
+		// Render SGH 241x241 15x15 grid with rgb(75,75,75) 1px borders.
+		// During live mirror (without cached full RGBA), read only the local 15x15 patch instead of full-frame getImageData.
+		let patchRgba: RgbaImage;
+		let patchOffX = 0;
+		let patchOffY = 0;
+		if (img.rgba || !this.liveMirrorActive) {
+			patchRgba = this.getImageRgba(img);
+		} else {
+			patchOffX = Math.max(0, cur.x - LOUPE_HALF);
+			patchOffY = Math.max(0, cur.y - LOUPE_HALF);
+			const x1 = Math.min(img.width, cur.x + LOUPE_HALF + 1);
+			const y1 = Math.min(img.height, cur.y + LOUPE_HALF + 1);
+			const pw = Math.max(1, x1 - patchOffX);
+			const ph = Math.max(1, y1 - patchOffY);
+			const pctx = img.canvas.getContext('2d', { willReadFrequently: true })!;
+			patchRgba = { width: pw, height: ph, data: pctx.getImageData(patchOffX, patchOffY, pw, ph).data };
+		}
 		const lctx = this.loupeCtx;
 		lctx.fillStyle = 'rgb(75,75,75)';
 		lctx.fillRect(0, 0, LOUPE_SIZE, LOUPE_SIZE);
@@ -2589,8 +2823,8 @@ export class ColorAssistantEditorPane extends EditorPane {
 			for (let dx = -LOUPE_HALF; dx <= LOUPE_HALF; dx++) {
 				const px = cur.x + dx;
 				if (px >= 0 && py >= 0 && px < img.width && py < img.height) {
-					const [pr, pg, pb] = this.readPixel(img, px, py);
-					lctx.fillStyle = `rgb(${pr},${pg},${pb})`;
+					const idx = ((py - patchOffY) * patchRgba.width + (px - patchOffX)) * 4;
+					lctx.fillStyle = `rgb(${patchRgba.data[idx]},${patchRgba.data[idx + 1]},${patchRgba.data[idx + 2]})`;
 				} else {
 					lctx.fillStyle = '#000000';
 				}
@@ -2599,7 +2833,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 		}
 
 		// SGH LoupeWriteBitmap.IsOffsetSame center stability highlight ring
-		const stab = computePixelStability(img.rgba, cur.x, cur.y, 10);
+		const stab = computePixelStability(patchRgba, cur.x - patchOffX, cur.y - patchOffY, 10);
 		const stabStyle = STABILITY_STYLE[stab];
 		const c0 = LOUPE_HALF * LOUPE_STRIDE;
 		lctx.strokeStyle = 'rgba(0,0,0,0.65)';
@@ -2609,7 +2843,10 @@ export class ColorAssistantEditorPane extends EditorPane {
 		lctx.lineWidth = 2.6;
 		lctx.strokeRect(c0 + 0.5, c0 + 0.5, LOUPE_STRIDE, LOUPE_STRIDE);
 
-		const [r, g, b] = this.readPixel(img, cur.x, cur.y);
+		const cIdx = ((cur.y - patchOffY) * patchRgba.width + (cur.x - patchOffX)) * 4;
+		const r = patchRgba.data[cIdx];
+		const g = patchRgba.data[cIdx + 1];
+		const b = patchRgba.data[cIdx + 2];
 		const hex = rgbToHex(r, g, b);
 		const hsv = rgbToHsv(r, g, b);
 		this.loupeXEl.textContent = String(cur.x);
@@ -2993,28 +3230,29 @@ export class ColorAssistantEditorPane extends EditorPane {
 	}
 
 	private renderFilmstrip(): void {
+		this.filmstripDisposables.clear();
 		clearNode(this.filmstrip);
 		clearNode(this.diffSelect);
 		append(this.diffSelect, mkOpt('', '对比:无'));
 		this.filmstrip.classList.toggle('hidden', this.images.length === 0);
 		for (const img of this.images) {
 			const thumb = append(this.filmstrip, $(`.al2-ca-thumb${img.id === this.activeImageId ? '.active' : ''}`, { title: `${img.name} (${img.width}×${img.height})` }));
-			append(thumb, $('img', { src: img.dataUrl, alt: img.name }));
+			append(thumb, $('img', { src: this.getThumbUrl(img), alt: img.name }));
 			append(thumb, $('.al2-ca-thumb-lbl')).textContent = img.name;
 			const acts = append(thumb, $('.al2-ca-thumb-acts'));
 			const bDiff = append(acts, $('button.al2-ca-thumb-btn', { title: '设为对比图' }));
 			bDiff.textContent = '⇄';
-			bDiff.addEventListener('click', e => {
+			this.filmstripDisposables.add(addDisposableListener(bDiff, 'click', (e: MouseEvent) => {
 				e.stopPropagation();
 				this.diffImageId = this.diffImageId === img.id ? '' : img.id;
 				this.diffSelect.value = this.diffImageId;
 				this.diffCache = null;
 				this.scheduleRender();
-			});
+			}));
 			const bDel = append(acts, $('button.al2-ca-thumb-btn', { title: '移除' }));
 			bDel.textContent = '×';
-			bDel.addEventListener('click', e => { e.stopPropagation(); this.removeImage(img.id); });
-			thumb.addEventListener('click', () => { this.selectImage(img.id, false); this.focusCanvas(); });
+			this.filmstripDisposables.add(addDisposableListener(bDel, 'click', (e: MouseEvent) => { e.stopPropagation(); this.removeImage(img.id); }));
+			this.filmstripDisposables.add(addDisposableListener(thumb, 'click', () => { this.selectImage(img.id, false); this.focusCanvas(); }));
 			if (img.id !== this.activeImageId) {
 				append(this.diffSelect, mkOpt(img.id, img.name));
 			}
@@ -3025,6 +3263,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 	private selectImage(id: string, fit: boolean): void {
 		const prev = this.getActiveImage();
 		this.activeImageId = id;
+		this.evictInactiveRgba();
 		if (this.diffImageId === id) { this.diffImageId = ''; }
 		this.diffCache = null;
 		this.maskCache = null;
@@ -3056,7 +3295,8 @@ export class ColorAssistantEditorPane extends EditorPane {
 	private removeImage(id: string): void {
 		const idx = this.images.findIndex(i => i.id === id);
 		if (idx < 0) { return; }
-		this.images.splice(idx, 1);
+		const [rem] = this.images.splice(idx, 1);
+		this.releaseImageBuffers(rem);
 		if (this.diffImageId === id) { this.diffImageId = ''; }
 		if (this.activeImageId === id) {
 			this.selectImage(this.images[Math.max(0, idx - 1)]?.id ?? '', true);
@@ -3072,23 +3312,19 @@ export class ColorAssistantEditorPane extends EditorPane {
 			const c = makeOffscreen(this.window.document, el.naturalWidth, el.naturalHeight);
 			const ctx = c.getContext('2d')!;
 			ctx.drawImage(el, 0, 0);
-			const data = ctx.getImageData(0, 0, el.naturalWidth, el.naturalHeight).data;
 			const loaded: LoadedImage = {
 				id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
 				name,
-				dataUrl,
 				width: el.naturalWidth,
 				height: el.naturalHeight,
 				canvas: c,
-				rgba: { width: el.naturalWidth, height: el.naturalHeight, data },
 			};
 			const had = Boolean(this.getActiveImage());
 			this.images.unshift(loaded);
-			if (this.images.length > MAX_HISTORY) {
-				const rem = this.images.pop();
-				if (rem && this.diffImageId === rem.id) { this.diffImageId = ''; }
-			}
 			this.selectImage(loaded.id, !had);
+			if (this.pruneImageHistory()) {
+				this.renderFilmstrip();
+			}
 			this.showToast(`已加载: ${name} (${loaded.width}×${loaded.height})`);
 		};
 		el.onerror = () => this.showToast(`图片解码失败: ${name}`, 'error');
@@ -3114,11 +3350,14 @@ export class ColorAssistantEditorPane extends EditorPane {
 		ctx.translate(nw / 2, nh / 2);
 		ctx.rotate(Math.PI / 2);
 		ctx.drawImage(img.canvas, -img.width / 2, -img.height / 2);
+		const oldCanvas = img.canvas;
 		img.canvas = c;
 		img.width = nw;
 		img.height = nh;
-		img.rgba = { width: nw, height: nh, data: ctx.getImageData(0, 0, nw, nh).data };
-		img.dataUrl = c.toDataURL('image/png');
+		img.rgba = undefined;
+		img.thumbUrl = undefined;
+		oldCanvas.width = 0;
+		oldCanvas.height = 0;
 		this.diffCache = null;
 		this.maskCache = null;
 		this.clearMatchResult();
@@ -3135,16 +3374,19 @@ export class ColorAssistantEditorPane extends EditorPane {
 		if (!img) { this.showToast('当前没有可保存的图片', 'warn'); return; }
 		const base = img.name.replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]/g, '_') || 'screenshot';
 		const proj = this.service.getActiveProject();
-		const uri = await this.fileDialogService.showSaveDialog({
-			defaultUri: proj ? toFileUri(joinFsPath(proj.rootPath, `${base}.png`)) : undefined,
-			filters: [{ name: 'PNG 图片', extensions: ['png'] }],
-		});
-		if (!uri) { return; }
 		try {
+			const uri = await this.fileDialogService.showSaveDialog({
+				defaultUri: proj ? toFileUri(joinFsPath(proj.rootPath, `${base}.png`)) : undefined,
+				filters: [{ name: 'PNG 图片', extensions: ['png'] }],
+			});
+			if (!uri) { return; }
+			await this.service.allowUserSelectedPaths([uri.fsPath]);
 			await this.service.backend.savePngBase64(uri.fsPath, img.canvas.toDataURL('image/png'));
 			this.showToast(`已保存图片: ${baseNameFsPath(uri.fsPath)}`);
 		} catch (err) {
-			this.showToast(`保存失败: ${err instanceof Error ? err.message : String(err)}`, 'error');
+			const msg = errorMessage(err);
+			this.notificationService.error(`保存图片失败: ${msg}`);
+			this.showToast(`保存失败: ${msg}`, 'error');
 		}
 	}
 
@@ -3177,17 +3419,24 @@ export class ColorAssistantEditorPane extends EditorPane {
 	}
 
 	private async importImages(): Promise<void> {
-		const picked = await this.fileDialogService.showOpenDialog({
-			canSelectMany: true,
-			filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'bmp', 'webp'] }],
-			openLabel: '载入到图色助手',
-		});
-		if (!picked) { return; }
-		for (const uri of picked) {
-			const b64 = await this.service.backend.readFileBase64(uri.fsPath);
-			const ext = baseNameFsPath(uri.fsPath).split('.').pop()?.toLowerCase() ?? 'png';
-			const mime = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
-			this.decodeImage(baseNameFsPath(uri.fsPath), `data:${mime};base64,${b64}`);
+		try {
+			const picked = await this.fileDialogService.showOpenDialog({
+				canSelectMany: true,
+				filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'bmp', 'webp'] }],
+				openLabel: '载入到图色助手',
+			});
+			if (!picked || picked.length === 0) { return; }
+			await this.service.allowUserSelectedPaths(picked.map(u => u.fsPath));
+			for (const uri of picked) {
+				const b64 = await this.service.backend.readFileBase64(uri.fsPath);
+				const ext = baseNameFsPath(uri.fsPath).split('.').pop()?.toLowerCase() ?? 'png';
+				const mime = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
+				this.decodeImage(baseNameFsPath(uri.fsPath), `data:${mime};base64,${b64}`);
+			}
+		} catch (err) {
+			const msg = errorMessage(err);
+			this.notificationService.error(`导入图片失败: ${msg}`);
+			this.showToast(`导入图片失败: ${msg}`, 'error');
 		}
 	}
 
@@ -3209,58 +3458,80 @@ export class ColorAssistantEditorPane extends EditorPane {
 	private async saveCrop(quickToRes: boolean): Promise<void> {
 		const img = this.getActiveImage();
 		if (!img || !this.cropRect) { return; }
-		const r = clampRect(this.cropRect, img.width, img.height);
-		const w = r.x2 - r.x1 + 1;
-		const h = r.y2 - r.y1 + 1;
-		const c = makeOffscreen(this.window.document, w, h);
-		const cctx = c.getContext('2d')!;
-		cctx.drawImage(img.canvas, r.x1, r.y1, w, h, 0, 0, w, h);
-		if (this.cropTransparentCheck?.checked) {
-			const idata = cctx.getImageData(0, 0, w, h);
-			const d = idata.data;
-			const corners = [
-				0,
-				(w - 1) * 4,
-				(h - 1) * w * 4,
-				((h - 1) * w + (w - 1)) * 4,
-			];
-			let bgR = 0, bgG = 0, bgB = 0;
-			for (const off of corners) { bgR += d[off]; bgG += d[off + 1]; bgB += d[off + 2]; }
-			bgR = Math.round(bgR / 4);
-			bgG = Math.round(bgG / 4);
-			bgB = Math.round(bgB / 4);
-			const tol = 8;
-			for (let i = 0; i < d.length; i += 4) {
-				if (Math.abs(d[i] - bgR) <= tol && Math.abs(d[i + 1] - bgG) <= tol && Math.abs(d[i + 2] - bgB) <= tol) {
-					d[i + 3] = 0;
+		try {
+			const r = clampRect(this.cropRect, img.width, img.height);
+			const w = r.x2 - r.x1 + 1;
+			const h = r.y2 - r.y1 + 1;
+			const c = makeOffscreen(this.window.document, w, h);
+			const cctx = c.getContext('2d')!;
+			cctx.drawImage(img.canvas, r.x1, r.y1, w, h, 0, 0, w, h);
+			if (this.cropTransparentCheck?.checked) {
+				const idata = cctx.getImageData(0, 0, w, h);
+				const d = idata.data;
+				const corners = [
+					0,
+					(w - 1) * 4,
+					(h - 1) * w * 4,
+					((h - 1) * w + (w - 1)) * 4,
+				];
+				let bgR = 0, bgG = 0, bgB = 0;
+				for (const off of corners) { bgR += d[off]; bgG += d[off + 1]; bgB += d[off + 2]; }
+				bgR = Math.round(bgR / 4);
+				bgG = Math.round(bgG / 4);
+				bgB = Math.round(bgB / 4);
+				const tol = 8;
+				for (let i = 0; i < d.length; i += 4) {
+					if (Math.abs(d[i] - bgR) <= tol && Math.abs(d[i + 1] - bgG) <= tol && Math.abs(d[i + 2] - bgB) <= tol) {
+						d[i + 3] = 0;
+					}
+				}
+				cctx.putImageData(idata, 0, 0);
+			}
+			const dataUrl = c.toDataURL('image/png');
+			c.width = 0;
+			c.height = 0;
+			const fileName = `${(this.featNameInput.value.trim() || 'template').replace(/[^a-zA-Z0-9_\u4e00-\u9fa5]/g, '_')}.png`;
+			const proj = this.service.getActiveProject();
+			let dest: string | undefined;
+			if (quickToRes && proj) {
+				dest = joinFsPath(proj.rootPath, 'res', fileName);
+				if (await this.service.backend.fileExists(dest)) {
+					const confirm = await this.dialogService.confirm({
+						type: 'warning',
+						message: `模板图片 res/${fileName} 已存在，是否覆盖？`,
+						detail: dest,
+						primaryButton: '覆盖',
+					});
+					if (!confirm.confirmed) {
+						return;
+					}
+				}
+			} else {
+				const uri = await this.fileDialogService.showSaveDialog({
+					defaultUri: proj ? toFileUri(joinFsPath(proj.rootPath, 'res', fileName)) : undefined,
+					filters: [{ name: 'PNG 图片', extensions: ['png'] }],
+				});
+				dest = uri?.fsPath;
+				if (dest) {
+					await this.service.allowUserSelectedPaths([dest]);
 				}
 			}
-			cctx.putImageData(idata, 0, 0);
+			if (dest) {
+				await this.service.backend.savePngBase64(dest, dataUrl);
+				this.templateImageName = baseNameFsPath(dest);
+				this.templateNameInput.value = this.templateImageName;
+				this.templateThumb.src = dataUrl;
+				this.templateThumb.classList.remove('hidden');
+				this.maybeRegenerateCode();
+				this.showToast(`已保存: ${this.templateImageName}`);
+				void this.service.refreshProjects();
+			}
+			this.clearCrop();
+		} catch (err) {
+			const msg = errorMessage(err);
+			this.notificationService.error(`保存裁图失败: ${msg}`);
+			this.showToast(`保存裁图失败: ${msg}`, 'error');
 		}
-		const dataUrl = c.toDataURL('image/png');
-		const fileName = `${(this.featNameInput.value.trim() || 'template').replace(/[^a-zA-Z0-9_\u4e00-\u9fa5]/g, '_')}.png`;
-		const proj = this.service.getActiveProject();
-		let dest: string | undefined;
-		if (quickToRes && proj) {
-			dest = joinFsPath(proj.rootPath, 'res', fileName);
-		} else {
-			const uri = await this.fileDialogService.showSaveDialog({
-				defaultUri: proj ? toFileUri(joinFsPath(proj.rootPath, 'res', fileName)) : undefined,
-				filters: [{ name: 'PNG 图片', extensions: ['png'] }],
-			});
-			dest = uri?.fsPath;
-		}
-		if (dest) {
-			await this.service.backend.savePngBase64(dest, dataUrl);
-			this.templateImageName = baseNameFsPath(dest);
-			this.templateNameInput.value = this.templateImageName;
-			this.templateThumb.src = dataUrl;
-			this.templateThumb.classList.remove('hidden');
-			this.maybeRegenerateCode();
-			this.showToast(`已保存: ${this.templateImageName}`);
-			void this.service.refreshProjects();
-		}
-		this.clearCrop();
 	}
 
 	private syncSelectedPointEditor(): void {
@@ -3542,17 +3813,18 @@ export class ColorAssistantEditorPane extends EditorPane {
 	}
 
 	private executeMatchOnImage(img: LoadedImage, fmt: CodeFormat, rect: Rect, activePts: ColorPoint[], collectAllUpTo: number): FeatureMatchResult {
+		const rgba = this.getImageRgba(img);
 		const cast = this.getDefaultCast();
 		const sim = this.getSim();
 		const order = this.getOrder();
 		if (isAnchorFormat(fmt)) {
-			return anchorsCompareColor(img.rgba, this.getDevWidth(), this.getDevHeight(), activePts, cast, sim);
+			return anchorsCompareColor(rgba, this.getDevWidth(), this.getDevHeight(), activePts, cast, sim);
 		}
 		if (isSghFormat(fmt) && isCompareFormat(fmt, this.prefs.diyFormat)) {
-			return sghCompareColor(img.rgba, activePts, cast, sim);
+			return sghCompareColor(rgba, activePts, cast, sim);
 		}
 		if (isSghFormat(fmt)) {
-			return sghFindMultiColor(img.rgba, rect, activePts, cast, sim, order, { collectAllUpTo });
+			return sghFindMultiColor(rgba, rect, activePts, cast, sim, order, { collectAllUpTo });
 		}
 		if (fmt === 'lazyman-table') {
 			const normRect = normalizeLazyManRegion(rect, img.width, img.height, 0);
@@ -3560,16 +3832,16 @@ export class ColorAssistantEditorPane extends EditorPane {
 				return { found: false, x: -1, y: -1, totalDelta: -1, maxAllowedDelta: 0, elapsedMs: 0, points: [], allHits: [] };
 			}
 			const { feature: folded } = buildLazyManFoldedFeature(activePts, cast, sim);
-			return findFeature(img.rgba, normRect, folded, 1.0, order, { collectAllUpTo });
+			return findFeature(rgba, normRect, folded, 1.0, order, { collectAllUpTo });
 		}
 		const { feature, absFeature, firstColor } = buildFeatureStrings(activePts, cast);
 		if (fmt === 'autolua2-isFeature') {
-			return isFeature(img.rgba, absFeature, sim, this.chkIsFeature255.checked);
+			return isFeature(rgba, absFeature, sim, this.chkIsFeature255.checked);
 		}
 		if (fmt === 'autolua2-isColor') {
 			const a = activePts[0];
-			const res = isFeature(img.rgba, `${a.x}|${a.y}|${firstColor}`, sim, false);
-			res.found = isColor(img.rgba, a.x, a.y, firstColor, sim);
+			const res = isFeature(rgba, `${a.x}|${a.y}|${firstColor}`, sim, false);
+			res.found = isColor(rgba, a.x, a.y, firstColor, sim);
 			res.x = res.found ? a.x : -1;
 			res.y = res.found ? a.y : -1;
 			res.allHits = res.found ? [{ x: a.x, y: a.y, totalDelta: res.totalDelta }] : [];
@@ -3580,7 +3852,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 		}
 		if (fmt === 'autolua2-findColor') {
 			const t0 = performance.now();
-			const hit = findColor(img.rgba, rect, firstColor, sim, order);
+			const hit = findColor(rgba, rect, firstColor, sim, order);
 			return {
 				found: hit.x !== -1,
 				x: hit.x,
@@ -3592,7 +3864,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 				allHits: hit.x !== -1 ? [{ x: hit.x, y: hit.y, totalDelta: 0 }] : [],
 			};
 		}
-		return findFeature(img.rgba, rect, feature, sim, order, { collectAllUpTo });
+		return findFeature(rgba, rect, feature, sim, order, { collectAllUpTo });
 	}
 
 	private runLocalTest(switchTab: boolean): void {
@@ -3625,7 +3897,7 @@ export class ColorAssistantEditorPane extends EditorPane {
 					throw new Error(`区域 [${rect.x1},${rect.y1},${rect.x2},${rect.y2}] 超出图片范围 (${img.width}×${img.height})，AutoLua2 引擎会报 "The coordinates are off screen"`);
 				}
 				const t0 = performance.now();
-				const cnt = getColorCount(img.rgba, rect, firstColor, sim);
+				const cnt = getColorCount(this.getImageRgba(img), rect, firstColor, sim);
 				this.clearMatchResult();
 				this.setTestResult(String(cnt), cnt > 0 ? 'ok' : 'fail');
 				this.matchSummary.className = cnt > 0 ? 'al2-pill-ok' : 'al2-pill-fail';
@@ -3814,50 +4086,270 @@ export class ColorAssistantEditorPane extends EditorPane {
 		this.showToast(disabled > 0 ? `已禁用 ${disabled} 个动态变化点` : '所有启用点均稳定一致');
 	}
 
+	private updateOcrRoiLabel(): void {
+		if (!this.ocrRoiLabel) { return; }
+		const img = this.getActiveImage();
+		const r = this.resolveEffectiveRect();
+		const isZero = r.x1 === 0 && r.y1 === 0 && r.x2 === 0 && r.y2 === 0;
+		const isFull = isZero || (img ? (r.x1 === 0 && r.y1 === 0 && r.x2 >= img.width - 1 && r.y2 >= img.height - 1) : false);
+		if (isFull) {
+			this.ocrRoiLabel.textContent = img ? `ROI: 全屏 (${img.width}×${img.height})` : 'ROI: 全屏';
+		} else {
+			const w = Math.max(1, r.x2 - r.x1 + 1);
+			const h = Math.max(1, r.y2 - r.y1 + 1);
+			this.ocrRoiLabel.textContent = `ROI: ${r.x1},${r.y1}→${r.x2},${r.y2} (${w}×${h})`;
+		}
+	}
+
+	private getOcrAssertionKeywords(): string[] {
+		const raw = this.ocrAssertInput?.value ?? '';
+		return raw.split('|').map(s => s.trim().toLowerCase()).filter(Boolean);
+	}
+
+	private matchesOcrAssertion(text: string): boolean {
+		const kws = this.getOcrAssertionKeywords();
+		if (kws.length === 0 || !text) { return false; }
+		const lower = text.toLowerCase();
+		return kws.some(kw => lower.includes(kw));
+	}
+
+	private refreshOcrAssertionUi(): void {
+		if (!this.ocrAssertBadge) { return; }
+		const kws = this.getOcrAssertionKeywords();
+		const joined = this.ocrJoinedOutput?.value ?? '';
+		if (kws.length === 0 || (!joined && this.remoteOcrBoxes.length === 0)) {
+			this.ocrAssertBadge.classList.add('hidden');
+			return;
+		}
+		const hit = this.matchesOcrAssertion(joined) || this.remoteOcrBoxes.some(b => this.matchesOcrAssertion(b.label));
+		this.ocrAssertBadge.className = `al2-ocr-assert-badge ${hit ? 'hit' : 'miss'}`;
+		this.ocrAssertBadge.textContent = hit ? '✓ 命中' : '✗ 未命中';
+		this.renderOcrBoxList();
+	}
+
+	private cropActiveCanvasToBase64(r: Rect): { base64: string; clamped: Rect; width: number; height: number } | null {
+		const img = this.getActiveImage();
+		if (!img) { return null; }
+		const isZero = r.x1 === 0 && r.y1 === 0 && r.x2 === 0 && r.y2 === 0;
+		const target = isZero ? { x1: 0, y1: 0, x2: img.width - 1, y2: img.height - 1 } : r;
+		const clamped = clampRect(target, img.width, img.height);
+		const w = Math.max(1, clamped.x2 - clamped.x1 + 1);
+		const h = Math.max(1, clamped.y2 - clamped.y1 + 1);
+		const c = makeOffscreen(this.window.document, w, h);
+		const ctx = c.getContext('2d')!;
+		ctx.drawImage(img.canvas, clamped.x1, clamped.y1, w, h, 0, 0, w, h);
+		// Lossless PNG for typical ROIs; high-quality JPEG for huge full-screen captures to keep TCP payload snappy
+		const dataUrl = (w * h <= 360000) ? c.toDataURL('image/png') : c.toDataURL('image/jpeg', 0.92);
+		c.width = 0;
+		c.height = 0;
+		const comma = dataUrl.indexOf(',');
+		if (comma < 0) { return null; }
+		return { base64: dataUrl.slice(comma + 1), clamped, width: w, height: h };
+	}
+
+	private clearOcrTest(): void {
+		this.remoteOcrBoxes = [];
+		this.highlightedOcrIdx = -1;
+		if (this.ocrStatusEl) {
+			this.ocrStatusEl.className = 'al2-muted al2-ocr-meta';
+			this.ocrStatusEl.textContent = '已清空 OCR 测试结果。';
+		}
+		if (this.ocrJoinedOutput) { this.ocrJoinedOutput.value = ''; }
+		if (this.ocrAssertBadge) { this.ocrAssertBadge.classList.add('hidden'); }
+		this.renderOcrBoxList();
+		this.scheduleRender();
+	}
+
+	private renderOcrBoxList(): void {
+		if (!this.ocrBoxList) { return; }
+		clearNode(this.ocrBoxList);
+		if (this.remoteOcrBoxes.length === 0) {
+			const empty = append(this.ocrBoxList, $('.al2-muted'));
+			empty.textContent = '暂无识别分段。';
+			return;
+		}
+		this.remoteOcrBoxes.forEach((box, idx) => {
+			const isHit = this.matchesOcrAssertion(box.label);
+			const isActive = idx === this.highlightedOcrIdx;
+			const row = append(this.ocrBoxList, $(`.al2-ocr-item${isActive ? '.active' : ''}${isHit ? '.hit' : ''}`));
+			const top = append(row, $('.al2-row.between'));
+			const left = append(top, $('.al2-row.al2-flex1'));
+			const idxEl = append(left, $('span.al2-ocr-idx.al2-mono'));
+			idxEl.textContent = `#${idx + 1}`;
+			const txtEl = append(left, $('span.al2-ocr-text'));
+			txtEl.textContent = box.label || '(空)';
+			txtEl.title = box.label;
+			const acts = append(top, $('.al2-ocr-actions'));
+			const btnCopyTxt = append(acts, mkBtn('词', '.xs', '复制此段识别文本'));
+			btnCopyTxt.addEventListener('click', e => {
+				e.stopPropagation();
+				void this.copyText(box.label, `已复制: ${box.label}`);
+			});
+			const rectStr = `${box.x}, ${box.y}, ${box.x + box.w}, ${box.y + box.h}`;
+			const btnCopyRect = append(acts, mkBtn('框', '.xs', `复制绝对坐标 (${rectStr})`));
+			btnCopyRect.addEventListener('click', e => {
+				e.stopPropagation();
+				void this.copyText(rectStr, `已复制坐标: ${rectStr}`);
+			});
+			const meta = append(row, $('.al2-ocr-rect.al2-mono'));
+			meta.textContent = `(${box.x}, ${box.y}) · ${box.w}×${box.h}`;
+
+			row.addEventListener('mouseenter', () => {
+				if (this.highlightedOcrIdx !== idx) {
+					this.highlightedOcrIdx = idx;
+					this.scheduleRender();
+				}
+			});
+			row.addEventListener('mouseleave', () => {
+				if (this.highlightedOcrIdx === idx) {
+					this.highlightedOcrIdx = -1;
+					this.scheduleRender();
+				}
+			});
+			row.addEventListener('click', () => {
+				this.highlightedOcrIdx = idx;
+				this.renderOcrBoxList();
+				this.scheduleRender();
+			});
+			row.addEventListener('dblclick', () => {
+				this.highlightedOcrIdx = idx;
+				this.centerOnPoint(Math.round(box.x + box.w / 2), Math.round(box.y + box.h / 2));
+				this.renderOcrBoxList();
+			});
+		});
+	}
+
+	private applyOcrResultToUi(res: IRemoteMatchTestResult, originRect: Rect, source: 'canvas' | 'live'): void {
+		this.highlightedOcrIdx = -1;
+		this.remoteOcrBoxes = (res.ocrBoxes ?? []).map(b => ({
+			label: b.label,
+			x: b.x + originRect.x1,
+			y: b.y + originRect.y1,
+			w: b.w,
+			h: b.h,
+		}));
+		const joined = this.remoteOcrBoxes.map(b => b.label).filter(Boolean).join('\n');
+		if (this.ocrJoinedOutput) {
+			this.ocrJoinedOutput.value = joined;
+		}
+		if (this.ocrStatusEl) {
+			const srcLabel = source === 'canvas' ? '画布' : '真机实时';
+			const modeLabel = res.ocrEngineMode === 'line' ? '极速单行' : 'det+rec';
+			const timeLabel = res.elapsedMs !== undefined ? ` · ${res.elapsedMs}ms` : '';
+			this.ocrStatusEl.className = `al2-mono al2-ocr-meta ${res.ok ? 'al2-pill-ok' : 'al2-pill-fail'}`;
+			this.ocrStatusEl.textContent = res.ok
+				? `[${srcLabel}] ${modeLabel}${timeLabel} · 共 ${this.remoteOcrBoxes.length} 段`
+				: res.text;
+		}
+		this.refreshOcrAssertionUi();
+		this.renderOcrBoxList();
+		this.scheduleRender();
+	}
+
+	private async runOcrTabTest(source: 'canvas' | 'live'): Promise<void> {
+		if (this.ocrRunning) { return; }
+		const devId = this.deviceSelect.value || this.service.getActiveDevice()?.id;
+		if (!devId) { this.showToast('请先选择已连接的设备', 'warn'); return; }
+		const img = this.getActiveImage();
+		if (source === 'canvas' && !img) {
+			this.showToast('请先截图或载入一张图片后再识别当前画布', 'warn');
+			return;
+		}
+
+		const lineOnly = this.ocrModeSelect.value === 'line';
+		const padPx = Math.max(0, Math.min(128, Number.parseInt(this.ocrTabPadInput.value, 10) || 0));
+		let padRgb: [number, number, number] = [-1, -1, -1];
+		if (!this.ocrTabSmartPadCheck.checked) {
+			const hex = (this.ocrTabPadColorInput.value || '#ffffff').replace('#', '');
+			const parseByte = (s: string) => { const n = Number.parseInt(s, 16); return Number.isFinite(n) ? n : 255; };
+			padRgb = [parseByte(hex.slice(0, 2)), parseByte(hex.slice(2, 4)), parseByte(hex.slice(4, 6))];
+		}
+
+		const r = this.resolveEffectiveRect();
+		const isZero = r.x1 === 0 && r.y1 === 0 && r.x2 === 0 && r.y2 === 0;
+		let sendRect = isZero && img ? { x1: 0, y1: 0, x2: img.width - 1, y2: img.height - 1 } : r;
+		let ocrImageBase64: string | undefined;
+		if (source === 'canvas') {
+			const cropped = this.cropActiveCanvasToBase64(sendRect);
+			if (!cropped) { this.showToast('裁剪画布区域失败', 'error'); return; }
+			sendRect = cropped.clamped;
+			ocrImageBase64 = cropped.base64;
+		}
+
+		this.ocrRunning = true;
+		this.btnOcrCanvas.disabled = true;
+		this.btnOcrLive.disabled = true;
+		this.remoteOcrBoxes = [];
+		this.highlightedOcrIdx = -1;
+		this.ocrStatusEl.className = 'al2-muted al2-ocr-meta';
+		this.ocrStatusEl.textContent = source === 'canvas'
+			? `正在将画布 ROI (${sendRect.x2 - sendRect.x1 + 1}×${sendRect.y2 - sendRect.y1 + 1}) 发送至设备执行 MNN OCR...`
+			: '正在真机实时截屏并执行 MNN OCR...';
+		this.scheduleRender();
+
+		try {
+			const res = await this.service.runRemoteMatchTest(devId, {
+				x1: sendRect.x1, y1: sendRect.y1, x2: sendRect.x2, y2: sendRect.y2,
+				feature: '', absFeature: '', sim: 1, order: 4,
+				mode: lineOnly ? 'autolua2-ocr-line' : 'autolua2-ocr',
+				ocrLineOnly: lineOnly,
+				ocrPadPx: padPx,
+				ocrPadRgb: padRgb,
+				ocrImageBase64,
+			});
+			this.applyOcrResultToUi(res, sendRect, source);
+			this.remoteResult.className = `al2-mono ${res.ok ? 'al2-pill-ok' : 'al2-pill-fail'}`;
+			this.remoteResult.textContent = res.text;
+			this.setTestResult(
+				res.ok
+					? `${res.ocrBoxes?.length ?? 0} 段${res.elapsedMs !== undefined ? ` / ${res.elapsedMs}ms` : ''}`
+					: 'OCR 失败',
+				res.ok ? 'ok' : 'fail',
+			);
+		} finally {
+			this.ocrRunning = false;
+			this.btnOcrCanvas.disabled = false;
+			this.btnOcrLive.disabled = false;
+		}
+	}
+
 	private async runRemoteTest(): Promise<void> {
 		const devId = this.deviceSelect.value || this.service.getActiveDevice()?.id;
 		const fmt = this.getFormat();
 		const activePts = this.points.filter(p => p.enabled);
 		this.remoteOcrBoxes = [];
+		this.highlightedOcrIdx = -1;
 		this.remoteImageHit = null;
 		this.scheduleRender();
 		if (!devId) { this.showToast('请先选择目标设备', 'warn'); return; }
-		if (fmt !== 'autolua2-ocr' && fmt !== 'autolua2-findImage' && activePts.length === 0) {
+		if (fmt !== 'autolua2-ocr' && fmt !== 'autolua2-ocr-line' && fmt !== 'autolua2-findImage' && activePts.length === 0) {
 			this.showToast('需要选择设备并至少取 1 个点', 'warn');
 			return;
 		}
 		const img = this.getActiveImage();
 		const r = this.resolveEffectiveRect();
 
-		if (fmt === 'autolua2-ocr') {
+		if (fmt === 'autolua2-ocr' || fmt === 'autolua2-ocr-line') {
 			const isFull = r.x1 === 0 && r.y1 === 0 && r.x2 === 0 && r.y2 === 0;
 			const sendRect = isFull && img ? { x1: 0, y1: 0, x2: img.width - 1, y2: img.height - 1 } : r;
 			const padPx = Math.max(0, Math.min(128, Number.parseInt(this.ocrPadInput.value, 10) || 0));
 			const hex = (this.ocrPadColorInput.value || '#ffffff').replace('#', '');
 			const parseByte = (s: string) => { const n = Number.parseInt(s, 16); return Number.isFinite(n) ? n : 255; };
-			const padRgb: [number, number, number] = [
-				parseByte(hex.slice(0, 2)),
-				parseByte(hex.slice(2, 4)),
-				parseByte(hex.slice(4, 6)),
-			];
-			this.remoteResult.textContent = '正在设备上执行 OCR 识别...';
+			const padRgb: [number, number, number] = padPx > 0
+				? [parseByte(hex.slice(0, 2)), parseByte(hex.slice(2, 4)), parseByte(hex.slice(4, 6))]
+				: [-1, -1, -1];
+			this.remoteResult.textContent = fmt === 'autolua2-ocr-line'
+				? '正在设备上执行极速单行 OCR 识别...'
+				: '正在设备上执行 MNN OCR 识别...';
 			const res = await this.service.runRemoteMatchTest(devId, {
 				x1: sendRect.x1, y1: sendRect.y1, x2: sendRect.x2, y2: sendRect.y2,
-				feature: '', absFeature: '', sim: 1, order: 4, mode: 'autolua2-ocr',
+				feature: '', absFeature: '', sim: 1, order: 4, mode: fmt,
+				ocrLineOnly: fmt === 'autolua2-ocr-line',
 				ocrPadPx: padPx, ocrPadRgb: padRgb,
 			});
 			this.remoteResult.className = `al2-mono ${res.ok ? 'al2-pill-ok' : 'al2-pill-fail'}`;
 			this.remoteResult.textContent = res.text;
-			if (res.ocrBoxes?.length) {
-				this.remoteOcrBoxes = res.ocrBoxes.map(b => ({
-					label: b.label,
-					x: b.x + sendRect.x1,
-					y: b.y + sendRect.y1,
-					w: b.w,
-					h: b.h,
-				}));
-				this.scheduleRender();
-			}
+			this.applyOcrResultToUi(res, sendRect, 'live');
 			return;
 		}
 
@@ -4089,20 +4581,27 @@ export class ColorAssistantEditorPane extends EditorPane {
 			usedKeys.add(uniqueName);
 			const keyExpr = isIdent.test(uniqueName) && !luaKeywords.has(uniqueName)
 				? uniqueName
-				: `[${JSON.stringify(uniqueName)}]`;
+				: `[${luaQuote(uniqueName)}]`;
 			const { feature, absFeature, firstColor, lrOffsets } = buildFeatureStrings(e.points, e.defaultCast);
-			lines.push(`    ${keyExpr} = { name = ${JSON.stringify(e.name)}, rect = { ${e.rect.x1}, ${e.rect.y1}, ${e.rect.x2}, ${e.rect.y2} }, feature = ${JSON.stringify(feature)}, absFeature = ${JSON.stringify(absFeature)}, firstColor = ${JSON.stringify(firstColor)}, offsets = ${JSON.stringify(lrOffsets)}, sim = ${e.sim}, order = ${e.order} },`);
+			lines.push(`    ${keyExpr} = { name = ${luaQuote(e.name)}, rect = { ${e.rect.x1}, ${e.rect.y1}, ${e.rect.x2}, ${e.rect.y2} }, feature = ${luaQuote(feature)}, absFeature = ${luaQuote(absFeature)}, firstColor = ${luaQuote(firstColor)}, offsets = ${luaQuote(lrOffsets)}, sim = ${e.sim}, order = ${e.order} },`);
 		}
 		lines.push('}', '', 'function M.find(entry)', '    local r = entry.rect', '    return findFeature(r[1], r[2], r[3], r[4], entry.feature, entry.sim, entry.order)', 'end', '', 'return M', '');
 		const proj = this.service.getActiveProject();
-		const uri = await this.fileDialogService.showSaveDialog({
-			defaultUri: proj ? toFileUri(joinFsPath(proj.rootPath, 'src', 'libs', 'features.lua')) : undefined,
-			filters: [{ name: 'Lua', extensions: ['lua'] }],
-		});
-		if (uri) {
-			await this.service.backend.writeTextFile(uri.fsPath, lines.join('\n'));
-			void this.service.refreshProjects();
-			this.showToast(`已导出 ${this.featureLibrary.length} 条特征`);
+		try {
+			const uri = await this.fileDialogService.showSaveDialog({
+				defaultUri: proj ? toFileUri(joinFsPath(proj.rootPath, 'src', 'libs', 'features.lua')) : undefined,
+				filters: [{ name: 'Lua', extensions: ['lua'] }],
+			});
+			if (uri) {
+				await this.service.allowUserSelectedPaths([uri.fsPath]);
+				await this.service.backend.writeTextFile(uri.fsPath, lines.join('\n'));
+				void this.service.refreshProjects();
+				this.showToast(`已导出 ${this.featureLibrary.length} 条特征`);
+			}
+		} catch (err) {
+			const msg = errorMessage(err);
+			this.notificationService.error(`导出特征库失败: ${msg}`);
+			this.showToast(`导出失败: ${msg}`, 'error');
 		}
 	}
 
@@ -4135,25 +4634,32 @@ export class ColorAssistantEditorPane extends EditorPane {
 
 	private async pickTemplateImage(): Promise<void> {
 		const proj = this.service.getActiveProject();
-		const picked = await this.fileDialogService.showOpenDialog({
-			defaultUri: proj ? toFileUri(joinFsPath(proj.rootPath, 'res')) : undefined,
-			filters: [{ name: 'PNG 模板图', extensions: ['png'] }],
-			openLabel: '选择模板图',
-		});
-		if (!picked?.[0]) { return; }
-		const full = picked[0].fsPath;
-		let rel = baseNameFsPath(full);
-		if (proj) {
-			const resPrefix = `${joinFsPath(proj.rootPath, 'res').replace(/\\/g, '/').toLowerCase()}/`;
-			const norm = full.replace(/\\/g, '/');
-			if (norm.toLowerCase().startsWith(resPrefix)) {
-				rel = norm.slice(resPrefix.length);
+		try {
+			const picked = await this.fileDialogService.showOpenDialog({
+				defaultUri: proj ? toFileUri(joinFsPath(proj.rootPath, 'res')) : undefined,
+				filters: [{ name: 'PNG 模板图', extensions: ['png'] }],
+				openLabel: '选择模板图',
+			});
+			if (!picked?.[0]) { return; }
+			const full = picked[0].fsPath;
+			await this.service.allowUserSelectedPaths([full]);
+			let rel = baseNameFsPath(full);
+			if (proj) {
+				const resPrefix = `${joinFsPath(proj.rootPath, 'res').replace(/\\/g, '/').toLowerCase()}/`;
+				const norm = full.replace(/\\/g, '/');
+				if (norm.toLowerCase().startsWith(resPrefix)) {
+					rel = norm.slice(resPrefix.length);
+				}
 			}
+			this.templateImageName = rel;
+			this.templateNameInput.value = rel;
+			this.maybeRegenerateCode();
+			await this.refreshTemplateThumb(full);
+		} catch (err) {
+			const msg = errorMessage(err);
+			this.notificationService.error(`选择模板图失败: ${msg}`);
+			this.showToast(`选择模板图失败: ${msg}`, 'error');
 		}
-		this.templateImageName = rel;
-		this.templateNameInput.value = rel;
-		this.maybeRegenerateCode();
-		await this.refreshTemplateThumb(full);
 	}
 
 	private async refreshTemplateThumb(explicitPath?: string): Promise<void> {
@@ -4202,14 +4708,17 @@ export class ColorAssistantEditorPane extends EditorPane {
 				if (existing) {
 					const sizeChanged = existing.width !== w || existing.height !== h;
 					if (sizeChanged) {
+						existing.canvas.width = 0;
+						existing.canvas.height = 0;
 						existing.canvas = makeOffscreen(this.window.document, w, h);
 						existing.width = w;
 						existing.height = h;
+						existing.thumbUrl = undefined;
 					}
 					const ctx = existing.canvas.getContext('2d')!;
 					ctx.drawImage(el, 0, 0);
-					existing.rgba = { width: w, height: h, data: ctx.getImageData(0, 0, w, h).data };
-					existing.dataUrl = dataUrl;
+					// Avoid full-frame getImageData on every incoming frame; compute lazily if pixels are inspected.
+					existing.rgba = undefined;
 					if (this.activeImageId !== liveId) {
 						this.selectImage(liveId, sizeChanged);
 					} else {
@@ -4226,15 +4735,16 @@ export class ColorAssistantEditorPane extends EditorPane {
 					const loaded: LoadedImage = {
 						id: liveId,
 						name: '实时投屏',
-						dataUrl,
 						width: w,
 						height: h,
 						canvas: c,
-						rgba: { width: w, height: h, data: ctx.getImageData(0, 0, w, h).data },
 					};
 					const had = Boolean(this.getActiveImage());
 					this.images.unshift(loaded);
 					this.selectImage(liveId, !had);
+					if (this.pruneImageHistory()) {
+						this.renderFilmstrip();
+					}
 				}
 				resolve();
 			};
@@ -4247,9 +4757,9 @@ export class ColorAssistantEditorPane extends EditorPane {
 		const devId = this.deviceSelect.value || this.targetDeviceId || this.service.getActiveDevice()?.id;
 		const dev = devId ? this.service.getDeviceById(devId) : undefined;
 		if (!dev) { this.showToast('没有可用设备，请先连接设备。', 'error'); return; }
-		if (this.autoRefreshTimer !== null) {
-			this.window.clearInterval(this.autoRefreshTimer);
-			this.autoRefreshTimer = null;
+		if (this.autoRefreshMs > 0) {
+			this.autoRefreshMs = 0;
+			this.autoRefreshTimer.cancel();
 			this.autoRefreshSelect.value = '0';
 		}
 		this.liveMirrorActive = true;
@@ -4287,17 +4797,27 @@ export class ColorAssistantEditorPane extends EditorPane {
 
 	protected override setEditorVisible(visible: boolean): void {
 		super.setEditorVisible(visible);
+		this.editorVisible = visible;
 		if (!visible) {
 			this.stopLiveMirror();
+			this.autoRefreshTimer.cancel();
+		} else {
+			this.syncAutoRefreshTimer(false);
 		}
 	}
 
 	override dispose(): void {
 		this.stopLiveMirror();
+		this.autoRefreshTimer.cancel();
 		this.resizeObserver?.disconnect();
-		if (this.autoRefreshTimer !== null) { this.window.clearInterval(this.autoRefreshTimer); }
 		if (this.toastTimer !== null) { this.window.clearTimeout(this.toastTimer); }
 		if (this.rafId) { this.window.cancelAnimationFrame(this.rafId); }
+		for (const img of this.images) {
+			this.releaseImageBuffers(img);
+		}
+		this.images = [];
+		this.diffCache = null;
+		this.maskCache = null;
 		super.dispose();
 	}
 }

@@ -271,7 +271,34 @@ export function generateVisionCode(input: CodeGenInput): CodeGenOutput {
 
     case 'autolua2-ocr':
       // saveScreen uses half-open [x, x1) x [y, y1), so +1 on x2/y2 preserves the inclusive ROI pixel!
-      code = `-- ${name} OCR 区域识别 (saveScreen 为左闭右开区间，已自动 +1)\nupdateScreen()\nlocal imgPath = (ROOT_DIR or "") .. "res/_ocr_tmp.png"\nsaveScreen(${x1}, ${y1}, ${x2 + 1}, ${y2 + 1}, imgPath, "png")\nlocal rawJson = Ocr:recognizeFile(imgPath, 0, 0, 0, 0)\nprint(rawJson)`;
+      code = [
+        `-- ${name} MNN PP-OCRv6-tiny 区域识别 (完整 det+rec，智能四角补边)`,
+        `updateScreen()`,
+        `local imgPath = Ocr:getCacheDir() .. "/_ocr_${safeVar}.png"`,
+        `saveScreen(${x1}, ${y1}, ${x2 + 1}, ${y2 + 1}, imgPath, "png")`,
+        `local f = io.open(imgPath, "rb")`,
+        `local bytes = f and f:read("*a") or ""; if f then f:close() end`,
+        `local rawJson = Ocr:recognizeBytes(bytes, 16, -1, -1, -1)`,
+        `pcall(os.remove, imgPath)`,
+        `local items = json.decode(rawJson) or {}`,
+        `for _, it in ipairs(items) do print(it.label, it.x, it.y, it.w, it.h) end`,
+      ].join('\n');
+      break;
+
+    case 'autolua2-ocr-line':
+      code = [
+        `-- ${name} MNN PP-OCRv6-tiny 极速单行识别 (跳过 det 检测头，适合数字/名称)`,
+        `updateScreen()`,
+        `local imgPath = Ocr:getCacheDir() .. "/_ocr_${safeVar}.png"`,
+        `saveScreen(${x1}, ${y1}, ${x2 + 1}, ${y2 + 1}, imgPath, "png")`,
+        `local f = io.open(imgPath, "rb")`,
+        `local bytes = f and f:read("*a") or ""; if f then f:close() end`,
+        `local rawJson = Ocr:recognizeLineBytes(bytes)`,
+        `pcall(os.remove, imgPath)`,
+        `local items = json.decode(rawJson) or {}`,
+        `local text = (items[1] and items[1].label) or ""`,
+        `print("${name}:", text)`,
+      ].join('\n');
       break;
 
     case 'autolua2-findImage':

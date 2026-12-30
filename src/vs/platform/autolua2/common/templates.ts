@@ -9,6 +9,42 @@ export interface TemplateFile {
   content: string;
 }
 
+/**
+ * Quote a user-provided value as a Lua 5.4 double-quoted string literal for generated template
+ * source. Same escaping rules as `luaQuote` (common/luaString.ts) for ASCII/control characters,
+ * but keeps non-ASCII characters (e.g. Chinese project names) readable instead of `\ddd` escapes;
+ * raw UTF-8 bytes are valid inside Lua string literals.
+ */
+function luaTemplateString(value: string): string {
+  let out = '"';
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (ch === '\\') {
+      out += '\\\\';
+    } else if (ch === '"') {
+      out += '\\"';
+    } else if (ch === '\n') {
+      out += '\\n';
+    } else if (ch === '\r') {
+      out += '\\r';
+    } else if (ch === '\t') {
+      out += '\\t';
+    } else if (code < 0x20 || code === 0x7f) {
+      out += '\\' + code.toString(10).padStart(3, '0');
+    } else if (code >= 0xd800 && code <= 0xdfff) {
+      out += '\u{fffd}'; // lone surrogate
+    } else {
+      out += ch;
+    }
+  }
+  return out + '"';
+}
+
+/** Make a value safe for a single-line Lua `--` comment. */
+function luaCommentText(value: string): string {
+  return value.replace(/[\r\n\u2028\u2029]+/g, ' ');
+}
+
 const DEFAULT_LUARC = JSON.stringify(
   {
     '$schema': 'https://raw.githubusercontent.com/LuaLS/vscode-lua/master/setting/schema.json',
@@ -239,22 +275,23 @@ export function buildProjectTemplate(
     { relativePath: 'res/config.json', content: '{\n  "enabled": "true",\n  "delayMs": "1000",\n  "remark": ""\n}\n' },
   ];
 
+  const commentName = luaCommentText(name);
   if (kind === 'blank') {
     files.push(
       {
         relativePath: 'src/main.lua',
-        content: `-- ${name} 主脚本 (src/main.lua)\nlocal w, h = getBaseSize()\nprint("Hello AutoLua2!", w, h)\nif UI then pcall(function() UI:showToast("Hello AutoLua2!", 0) end) end\n\nwhile true do\n    if isChangeDirection() then resetScreen(0, 0) end\n    local c = getColor(0, 0)\n    print(string.format("pixel(0,0) = 0x%06X", c))\n    sleep(2000)\nend\n`,
+        content: `-- ${commentName} 主脚本 (src/main.lua)\nlocal w, h = getBaseSize()\nprint("Hello AutoLua2!", w, h)\nif UI then pcall(function() UI:showToast("Hello AutoLua2!", 0) end) end\n\nwhile true do\n    if isChangeDirection() then resetScreen(0, 0) end\n    local c = getColor(0, 0)\n    print(string.format("pixel(0,0) = 0x%06X", c))\n    sleep(2000)\nend\n`,
       },
       {
         relativePath: 'ui/main.lua',
-        content: `-- ${name} 配置界面 (ui/main.lua)\nlocal lbl = Label():text("${name}"):fontSize(20):textAlign(TextAlign.CENTER)\nlbl:width(MeasurementType.MATCH_PARENT):marginTop(40)\nwindow:addView(lbl)\n`,
+        content: `-- ${commentName} 配置界面 (ui/main.lua)\nlocal lbl = Label():text(${luaTemplateString(name)}):fontSize(20):textAlign(TextAlign.CENTER)\nlbl:width(MeasurementType.MATCH_PARENT):marginTop(40)\nwindow:addView(lbl)\n`,
       }
     );
   } else if (kind === 'mln-ui') {
     files.push(
       {
         relativePath: 'src/main.lua',
-        content: `-- ${name} 主脚本 (src/main.lua)\nlocal function loadConfig()\n    local cfg = { enabled = "true", delayMs = "1000", remark = "" }\n    local ok, raw = pcall(loadresource, "config.json")\n    if ok and type(raw) == "string" and raw ~= "" then\n        local dok, parsed = pcall(json.decode, raw)\n        if dok and type(parsed) == "table" then\n            for k, v in pairs(parsed) do cfg[k] = v end\n        end\n    end\n    return cfg\nend\n\nlocal cfg = loadConfig()\nlocal delayMs = tonumber(cfg.delayMs) or 1000\nprint("配置已加载: enabled=" .. tostring(cfg.enabled) .. ", delayMs=" .. delayMs)\nif UI then pcall(function() UI:showToast("${name} 已启动", 0) end) end\n\nwhile tostring(cfg.enabled) == "true" do\n    if isChangeDirection() then resetScreen(0, 0) end\n    print("运行中...", os.date("%H:%M:%S"))\n    sleep(delayMs)\nend\nprint("主循环未启用，脚本退出")\n`,
+        content: `-- ${commentName} 主脚本 (src/main.lua)\nlocal function loadConfig()\n    local cfg = { enabled = "true", delayMs = "1000", remark = "" }\n    local ok, raw = pcall(loadresource, "config.json")\n    if ok and type(raw) == "string" and raw ~= "" then\n        local dok, parsed = pcall(json.decode, raw)\n        if dok and type(parsed) == "table" then\n            for k, v in pairs(parsed) do cfg[k] = v end\n        end\n    end\n    return cfg\nend\n\nlocal cfg = loadConfig()\nlocal delayMs = tonumber(cfg.delayMs) or 1000\nprint("配置已加载: enabled=" .. tostring(cfg.enabled) .. ", delayMs=" .. delayMs)\nif UI then pcall(function() UI:showToast(${luaTemplateString(`${name} 已启动`)}, 0) end) end\n\nwhile tostring(cfg.enabled) == "true" do\n    if isChangeDirection() then resetScreen(0, 0) end\n    print("运行中...", os.date("%H:%M:%S"))\n    sleep(delayMs)\nend\nprint("主循环未启用，脚本退出")\n`,
       },
       { relativePath: 'ui/main.lua', content: MLN_UI_MAIN }
     );

@@ -4,8 +4,9 @@
  *--------------------------------------------------------------------------------------------*/
 
 import './media/autoLua2.css';
-import { $, Dimension, append, clearNode } from '../../../../base/browser/dom.js';
+import { $, Dimension, addDisposableListener, append, clearNode } from '../../../../base/browser/dom.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
+import { DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
@@ -18,7 +19,9 @@ import { EditorPane } from '../../../browser/parts/editor/editorPane.js';
 import { IEditorOpenContext } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { IEditorGroup } from '../../../services/editor/common/editorGroupsService.js';
+import { ILifecycleService } from '../../../services/lifecycle/common/lifecycle.js';
 import { IAutoLua2WorkbenchService, joinFsPath } from './autoLua2Service.js';
+import { createAl2Button, errorMessage, fillSelectOptions } from './autoLua2DomHelpers.js';
 import { IUiDesignerOpenRequest, UiDesignerEditorInput } from './uiDesignerEditorInput.js';
 
 interface UiOption {
@@ -180,6 +183,12 @@ export class UiDesignerEditorPane extends EditorPane {
 	private presetNames: string[] = [];
 	private selectedPreset = '';
 	private renderTimer: number | undefined;
+	/** Bumped on every loadProject call; async results of older loads are dropped. */
+	private loadGen = 0;
+	private disposed = false;
+	private boundInput: UiDesignerEditorInput | undefined;
+	private readonly boundInputListener = this._register(new MutableDisposable());
+	private readonly previewDisposables = this._register(new DisposableStore());
 
 	constructor(
 		group: IEditorGroup,
@@ -190,8 +199,15 @@ export class UiDesignerEditorPane extends EditorPane {
 		@INotificationService private readonly notificationService: INotificationService,
 		@IQuickInputService private readonly quickInputService: IQuickInputService,
 		@IDialogService private readonly dialogService: IDialogService,
+		@ILifecycleService lifecycleService: ILifecycleService,
 	) {
 		super(UiDesignerEditorPane.ID, group, telemetryService, themeService, storageService);
+		// Window close / reload: give the user a chance to save unsaved ui.json edits.
+		this._register(lifecycleService.onBeforeShutdown(e => {
+			if (this.dirty) {
+				e.veto(this.confirmDiscardIfDirty().then(proceed => !proceed), 'autolua2.uiDesigner.unsaved');
+			}
+		}));
 	}
 
 	protected override createEditor(parent: HTMLElement): void {
@@ -203,12 +219,12 @@ export class UiDesignerEditorPane extends EditorPane {
 		append(leftHdr, $('span.codicon.codicon-layout'));
 		append(leftHdr, $('span.al2-uid-title')).textContent = '声明式 UI 预览';
 		this.projectSelect = append(leftHdr, $('select.al2-inp.al2-uid-proj-sel')) as HTMLSelectElement;
-		this.projectSelect.addEventListener('change', () => {
+		this._register(addDisposableListener(this.projectSelect, 'change', () => {
 			const proj = this.service.getProjects().find(p => p.rootPath === this.projectSelect.value);
 			if (proj) {
-				void this.loadProject(proj);
+				void this.loadProject(proj, { confirmIfDirty: true });
 			}
-		});
+		}));
 		this.pathBadge = append(leftHdr, $('span.al2-uid-path.al2-mono')) as HTMLSpanElement;
 		this.pathBadge.textContent = '-';
 		this.dirtyBadge = append(leftHdr, $('span.al2-uid-dirty.hidden')) as HTMLSpanElement;
@@ -219,7 +235,7 @@ export class UiDesignerEditorPane extends EditorPane {
 		this.mkBtn(rightHdr, '格式化', () => this.formatJson());
 		this.mkBtn(rightHdr, '设为 uiEntry', () => void this.setAsUiEntry());
 		this.mkBtn(rightHdr, '刷新', () => {
-			if (this.currentProject) { void this.loadProject(this.currentProject); }
+			if (this.currentProject) { void this.loadProject(this.currentProject, { confirmIfDirty: true }); }
 		});
 		this.mkBtn(rightHdr, '保存', () => void this.saveSchema(), '.primary');
 
@@ -245,23 +261,23 @@ export class UiDesignerEditorPane extends EditorPane {
 			['分页', () => this.insertPage()],
 		];
 		for (const [label, fn] of chips) {
-			const b = append(palette, $('button.al2-btn.xs')) as HTMLButtonElement;
-			b.textContent = label;
-			b.addEventListener('click', fn);
+			createAl2Button(palette, this._store, label, fn, { cls: '.xs' });
 		}
 
 		this.errorBanner = append(leftPane, $('.al2-uid-error.hidden'));
 		this.editorArea = append(leftPane, $('textarea.al2-uid-textarea.al2-mono', { spellcheck: 'false', placeholder: '在此编写 ui.json，或点击上方「默认模板」生成示例...' })) as HTMLTextAreaElement;
-		this.editorArea.addEventListener('input', () => {
+		this._register(addDisposableListener(this.editorArea, 'input', () => {
 			this.setDirty(true);
 			this.schedulePreviewRender();
-		});
-		this.editorArea.addEventListener('keydown', e => {
+		}));
+		this._register(addDisposableListener(this.editorArea, 'keydown', (e: KeyboardEvent) => {
 			if ((e.ctrlKey || e.metaKey) && e.code === 'KeyS') {
+				// Handle locally and stop the workbench save keybinding from saving a second time.
 				e.preventDefault();
+				e.stopPropagation();
 				void this.saveSchema();
 			}
-		});
+		}));
 
 		// Right: simulated phone preview + config preview
 		const rightPane = append(body, $('.al2-uid-preview-pane'));
@@ -286,36 +302,48 @@ export class UiDesignerEditorPane extends EditorPane {
 	}
 
 	private mkBtn(parent: HTMLElement, label: string, onClick: () => void, extra = ''): HTMLButtonElement {
-		const b = append(parent, $(`button.al2-btn.xs${extra}`)) as HTMLButtonElement;
-		b.textContent = label;
-		b.addEventListener('click', onClick);
-		return b;
+		return createAl2Button(parent, this._store, label, onClick, { cls: `.xs${extra}` });
 	}
 
 	private setDirty(v: boolean): void {
 		this.dirty = v;
 		this.dirtyBadge.classList.toggle('hidden', !v);
+		this.boundInput?.setDirty(v);
+	}
+
+	/**
+	 * When there are unsaved edits, asks Save / Don't Save / Cancel.
+	 * Resolves `true` if the caller may proceed (saved successfully or user chose to discard).
+	 */
+	private async confirmDiscardIfDirty(): Promise<boolean> {
+		if (!this.dirty) {
+			return true;
+		}
+		const { result } = await this.dialogService.prompt<'save' | 'discard'>({
+			type: 'warning',
+			message: `${this.currentRelPath} 有未保存的修改，是否保存？`,
+			detail: '如果不保存，你的修改将会丢失。',
+			buttons: [
+				{ label: '保存', run: () => 'save' },
+				{ label: '不保存', run: () => 'discard' },
+			],
+			cancelButton: true,
+		});
+		if (result === 'save') {
+			return this.saveSchema();
+		}
+		return result === 'discard';
 	}
 
 	private syncProjects(loadIfEmpty: boolean): void {
 		const projects = this.service.getProjects();
-		clearNode(this.projectSelect);
-		if (projects.length === 0) {
-			const opt = append(this.projectSelect, $('option', { value: '' })) as HTMLOptionElement;
-			opt.textContent = '无 AutoLua2 项目';
-			return;
-		}
-		for (const p of projects) {
-			const opt = append(this.projectSelect, $('option', { value: p.rootPath })) as HTMLOptionElement;
-			opt.textContent = `${p.name} (v${p.version})`;
-		}
 		const target = this.currentProject
 			? projects.find(p => p.rootPath.toLowerCase() === this.currentProject!.rootPath.toLowerCase())
 			: this.service.getActiveProject() ?? projects[0];
+		fillSelectOptions(this.projectSelect, projects.map(p => ({ value: p.rootPath, label: `${p.name} (v${p.version})` })), target?.rootPath, '无 AutoLua2 项目');
 		if (target) {
-			this.projectSelect.value = target.rootPath;
 			if (loadIfEmpty || !this.currentProject) {
-				void this.loadProject(target);
+				void this.loadProject(target, { keepDirtyEditsOfSameProject: true });
 			}
 		}
 	}
@@ -336,60 +364,111 @@ export class UiDesignerEditorPane extends EditorPane {
 		return { rel: 'ui/ui.json', full: nested };
 	}
 
-	private async loadProject(proj: AutoLuaProject): Promise<void> {
-		this.currentProject = proj;
-		this.projectSelect.value = proj.rootPath;
-		this.activePageIdx = 0;
-		this.selectedPreset = '';
-		const { rel, full } = await this.resolveUiJsonPath(proj);
-		this.currentRelPath = rel;
-		this.currentFilePath = full;
-		this.pathBadge.textContent = rel;
-
-		let raw = '';
-		if (await this.service.backend.fileExists(full)) {
-			try {
-				raw = await this.service.backend.readTextFile(full);
-			} catch (err) {
-				this.notificationService.error(`读取 ${rel} 失败: ${err instanceof Error ? err.message : String(err)}`);
+	/**
+	 * Loads ui.json + res/config.json + presets of `proj`. Results are applied atomically and only if this is
+	 * still the latest load and the pane is alive.
+	 * - `confirmIfDirty`: ask Save / Don't Save / Cancel before discarding unsaved edits.
+	 * - `keepDirtyEditsOfSameProject`: if there are unsaved edits for the same project, keep them (no reload);
+	 *   for a different project fall back to `confirmIfDirty`.
+	 */
+	private async loadProject(proj: AutoLuaProject, opts?: { confirmIfDirty?: boolean; keepDirtyEditsOfSameProject?: boolean }): Promise<void> {
+		const sameProject = this.currentProject?.rootPath.toLowerCase() === proj.rootPath.toLowerCase();
+		if (this.dirty) {
+			if (opts?.keepDirtyEditsOfSameProject && sameProject) {
+				this.projectSelect.value = proj.rootPath;
+				return;
 			}
-		} else {
-			raw = `${JSON.stringify(DEFAULT_TEMPLATE, null, 2)}\n`;
-			this.pathBadge.textContent = `${rel} (新建未保存)`;
+			if (opts?.confirmIfDirty || opts?.keepDirtyEditsOfSameProject) {
+				const gen = this.loadGen;
+				const proceed = await this.confirmDiscardIfDirty();
+				if (this.disposed || gen !== this.loadGen) { return; }
+				if (!proceed) {
+					// Cancelled: restore the selector to the project that is actually loaded.
+					this.projectSelect.value = this.currentProject?.rootPath ?? '';
+					return;
+				}
+			}
 		}
-		this.editorArea.value = raw;
-		this.setDirty(false);
 
-		// Load res/config.json
-		this.previewConfig = {};
-		const cfgPath = joinFsPath(proj.rootPath, 'res', 'config.json');
-		if (await this.service.backend.fileExists(cfgPath)) {
+		const gen = ++this.loadGen;
+		this.projectSelect.value = proj.rootPath;
+		try {
+			const { rel, full } = await this.resolveUiJsonPath(proj);
+			if (this.disposed || gen !== this.loadGen) { return; }
+
+			let raw = '';
+			let isNew = false;
+			if (await this.service.backend.fileExists(full)) {
+				try {
+					raw = await this.service.backend.readTextFile(full);
+				} catch (err) {
+					if (gen === this.loadGen) {
+						this.notificationService.error(`读取 ${rel} 失败: ${errorMessage(err)}`);
+					}
+				}
+			} else {
+				raw = `${JSON.stringify(DEFAULT_TEMPLATE, null, 2)}\n`;
+				isNew = true;
+			}
+			if (this.disposed || gen !== this.loadGen) { return; }
+
+			// Load res/config.json
+			let config: Record<string, unknown> = {};
+			const cfgPath = joinFsPath(proj.rootPath, 'res', 'config.json');
 			try {
-				const parsed = JSON.parse(await this.service.backend.readTextFile(cfgPath));
-				if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-					this.previewConfig = parsed as Record<string, unknown>;
+				if (await this.service.backend.fileExists(cfgPath)) {
+					const parsed = JSON.parse(await this.service.backend.readTextFile(cfgPath));
+					if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+						config = parsed as Record<string, unknown>;
+					}
 				}
 			} catch {
-				// Ignore malformed config during preview load
+				// Ignore malformed / unreadable config during preview load
 			}
-		}
+			const presets = await this.readPresetNames(proj.rootPath);
+			if (this.disposed || gen !== this.loadGen) { return; }
 
-		await this.loadPresetList();
-		this.renderPreview();
+			// Apply everything at once so project, path, content and config always belong together.
+			this.currentProject = proj;
+			this.currentRelPath = rel;
+			this.currentFilePath = full;
+			this.pathBadge.textContent = isNew ? `${rel} (新建未保存)` : rel;
+			this.activePageIdx = 0;
+			this.selectedPreset = '';
+			this.editorArea.value = raw;
+			this.previewConfig = config;
+			this.presetNames = presets;
+			this.setDirty(false);
+			this.renderPreview();
+		} catch (err) {
+			if (this.disposed || gen !== this.loadGen) { return; }
+			this.projectSelect.value = this.currentProject?.rootPath ?? '';
+			this.notificationService.error(`加载项目 ${proj.name} 的 UI 配置失败: ${errorMessage(err)}`);
+		}
 	}
 
-	private async loadPresetList(): Promise<void> {
-		this.presetNames = [];
-		if (!this.currentProject) { return; }
-		const dir = joinFsPath(this.currentProject.rootPath, 'res', 'presets');
+	private async readPresetNames(rootPath: string): Promise<string[]> {
+		const dir = joinFsPath(rootPath, 'res', 'presets');
 		try {
 			const entries = await this.service.backend.readDirectory(dir);
-			this.presetNames = entries
+			return entries
 				.filter(e => !e.isDir && e.name.toLowerCase().endsWith('.json'))
 				.map(e => e.name.slice(0, -5))
 				.sort();
 		} catch {
-			// Directory may not exist yet
+			return []; // Directory may not exist yet
+		}
+	}
+
+	private async loadPresetList(): Promise<void> {
+		const project = this.currentProject;
+		if (!project) {
+			this.presetNames = [];
+			return;
+		}
+		const names = await this.readPresetNames(project.rootPath);
+		if (this.currentProject === project) {
+			this.presetNames = names;
 		}
 	}
 
@@ -455,14 +534,18 @@ export class UiDesignerEditorPane extends EditorPane {
 	}
 
 	private async insertDefaultTemplate(): Promise<void> {
-		if (this.editorArea.value.trim().length > 0 && this.dirty) {
-			const c = await this.dialogService.confirm({ message: '当前编辑器有未保存修改，确定替换为默认模板吗？', primaryButton: '替换' });
-			if (!c.confirmed) { return; }
+		try {
+			if (this.editorArea.value.trim().length > 0 && this.dirty) {
+				const c = await this.dialogService.confirm({ message: '当前编辑器有未保存修改，确定替换为默认模板吗？', primaryButton: '替换' });
+				if (!c.confirmed) { return; }
+			}
+			this.editorArea.value = `${JSON.stringify(DEFAULT_TEMPLATE, null, 2)}\n`;
+			this.activePageIdx = 0;
+			this.setDirty(true);
+			this.renderPreview();
+		} catch (err) {
+			this.notificationService.error(`填充默认模板失败: ${errorMessage(err)}`);
 		}
-		this.editorArea.value = `${JSON.stringify(DEFAULT_TEMPLATE, null, 2)}\n`;
-		this.activePageIdx = 0;
-		this.setDirty(true);
-		this.renderPreview();
 	}
 
 	private formatJson(): void {
@@ -472,37 +555,64 @@ export class UiDesignerEditorPane extends EditorPane {
 		this.setDirty(true);
 	}
 
-	private async saveSchema(): Promise<void> {
-		if (!this.currentProject || !this.currentFilePath) {
+	private async saveSchema(): Promise<boolean> {
+		const project = this.currentProject;
+		const filePath = this.currentFilePath;
+		const relPath = this.currentRelPath;
+		if (!project || !filePath) {
 			this.notificationService.warn('请先选择一个 AutoLua2 项目。');
-			return;
+			return false;
 		}
 		if (!this.parseSchema()) {
 			this.notificationService.error('JSON 存在语法错误，请修正后再保存。');
-			return;
+			return false;
 		}
-		await this.service.backend.writeTextFile(this.currentFilePath, this.editorArea.value);
-		this.pathBadge.textContent = this.currentRelPath;
-		this.setDirty(false);
-		this.notificationService.status(`已保存 ${this.currentRelPath}`, { hideAfter: 2500 });
+		const content = this.editorArea.value;
+		try {
+			await this.service.backend.writeTextFile(filePath, content);
+		} catch (err) {
+			this.notificationService.error(`保存 ${relPath} 失败: ${errorMessage(err)}`);
+			return false;
+		}
+		if (this.currentFilePath === filePath) {
+			this.pathBadge.textContent = relPath;
+			// Only clear dirty if nothing was typed while the write was in flight.
+			if (this.editorArea.value === content) {
+				this.setDirty(false);
+			}
+		}
+		this.notificationService.status(`已保存 ${relPath}`, { hideAfter: 2500 });
+		return true;
 	}
 
 	private async setAsUiEntry(): Promise<void> {
-		if (!this.currentProject) { return; }
-		if (this.dirty || !(await this.service.backend.fileExists(this.currentFilePath))) {
-			await this.saveSchema();
+		const project = this.currentProject;
+		if (!project) { return; }
+		try {
+			if (this.dirty || !(await this.service.backend.fileExists(this.currentFilePath))) {
+				if (!(await this.saveSchema())) {
+					return;
+				}
+			}
+			const relPath = this.currentRelPath;
+			const nextPkg = { ...project.packageJson, uiEntry: relPath };
+			await this.service.backend.updatePackageJson(project.rootPath, nextPkg);
+			await this.service.refreshProjects();
+			this.notificationService.info(`已将 package.json 的 uiEntry 设为 ${relPath}`);
+		} catch (err) {
+			this.notificationService.error(`设置 uiEntry 失败: ${errorMessage(err)}`);
 		}
-		const nextPkg = { ...this.currentProject.packageJson, uiEntry: this.currentRelPath };
-		await this.service.backend.updatePackageJson(this.currentProject.rootPath, nextPkg);
-		await this.service.refreshProjects();
-		this.notificationService.info(`已将 package.json 的 uiEntry 设为 ${this.currentRelPath}`);
 	}
 
 	private async saveConfigJson(): Promise<void> {
 		if (!this.currentProject) { return; }
 		const cfgPath = joinFsPath(this.currentProject.rootPath, 'res', 'config.json');
-		await this.service.backend.writeTextFile(cfgPath, `${JSON.stringify(this.previewConfig, null, 2)}\n`);
-		this.notificationService.status('已写入 res/config.json', { hideAfter: 2500 });
+		try {
+			await this.service.backend.writeTextFile(cfgPath, `${JSON.stringify(this.previewConfig, null, 2)}\n`);
+			this.notificationService.status('已写入 res/config.json', { hideAfter: 2500 });
+		} catch (err) {
+			this.notificationService.error(`写入 res/config.json 失败: ${errorMessage(err)}`);
+		}
 	}
 
 	private schedulePreviewRender(): void {
@@ -520,6 +630,7 @@ export class UiDesignerEditorPane extends EditorPane {
 	}
 
 	private renderPreview(): void {
+		this.previewDisposables.clear();
 		clearNode(this.phoneBody);
 		const schema = this.parseSchema();
 		if (!schema) {
@@ -581,31 +692,43 @@ export class UiDesignerEditorPane extends EditorPane {
 				o.textContent = name;
 			}
 			sel.value = this.selectedPreset;
-			sel.addEventListener('change', () => {
+			this.previewDisposables.add(addDisposableListener(sel, 'change', () => {
 				const name = sel.value;
+				const project = this.currentProject;
 				this.selectedPreset = name;
-				if (!name || !this.currentProject) { return; }
-				const pf = joinFsPath(this.currentProject.rootPath, 'res', 'presets', `${name}.json`);
-				void this.service.backend.readTextFile(pf).then(txt => {
-					const loaded = JSON.parse(txt);
+				if (!name || !project) { return; }
+				const pf = joinFsPath(project.rootPath, 'res', 'presets', `${name}.json`);
+				this.service.backend.readTextFile(pf).then(txt => {
+					if (this.disposed || this.currentProject !== project || this.selectedPreset !== name) { return; }
+					let loaded: unknown;
+					try {
+						loaded = JSON.parse(txt);
+					} catch (err) {
+						this.notificationService.error(`预设 ${name}.json 不是有效的 JSON: ${errorMessage(err)}`);
+						return;
+					}
 					if (loaded && typeof loaded === 'object' && !Array.isArray(loaded)) {
 						Object.assign(this.previewConfig, loaded as Record<string, unknown>);
 						this.renderPreview();
 					}
-				}, () => undefined);
-			});
+				}, err => {
+					if (!this.disposed) {
+						this.notificationService.error(`读取预设 ${name} 失败: ${errorMessage(err)}`);
+					}
+				});
+			}));
 			const bSave = append(bar, $('button.al2-uid-p-chip.primary')) as HTMLButtonElement;
 			bSave.textContent = '另存';
-			bSave.addEventListener('click', () => void this.savePreset());
+			this.previewDisposables.add(addDisposableListener(bSave, 'click', () => void this.savePreset()));
 			const bReset = append(bar, $('button.al2-uid-p-chip')) as HTMLButtonElement;
 			bReset.textContent = '重置';
-			bReset.addEventListener('click', () => {
+			this.previewDisposables.add(addDisposableListener(bReset, 'click', () => {
 				for (const [k, v] of defaults) {
 					this.previewConfig[k] = cloneJson(v);
 				}
 				this.selectedPreset = '';
 				this.renderPreview();
-			});
+			}));
 		}
 
 		// Tabs
@@ -614,10 +737,10 @@ export class UiDesignerEditorPane extends EditorPane {
 			pages.forEach((pg, idx) => {
 				const tab = append(tabs, $(`button.al2-uid-p-tab${idx === this.activePageIdx ? '.active' : ''}`)) as HTMLButtonElement;
 				tab.textContent = pg.title;
-				tab.addEventListener('click', () => {
+				this.previewDisposables.add(addDisposableListener(tab, 'click', () => {
 					this.activePageIdx = idx;
 					this.renderPreview();
-				});
+				}));
 			});
 		}
 
@@ -631,16 +754,22 @@ export class UiDesignerEditorPane extends EditorPane {
 	}
 
 	private async savePreset(): Promise<void> {
-		if (!this.currentProject) { return; }
-		const raw = await this.quickInputService.input({ prompt: '输入预设名称（将保存到 res/presets/<name>.json）', placeHolder: '日常' });
-		const safe = (raw ?? '').trim().replace(/[\\/:*?"<>|]+/g, '_').trim();
-		if (!safe) { return; }
-		const pf = joinFsPath(this.currentProject.rootPath, 'res', 'presets', `${safe}.json`);
-		await this.service.backend.writeTextFile(pf, `${JSON.stringify(this.previewConfig, null, 2)}\n`);
-		this.selectedPreset = safe;
-		await this.loadPresetList();
-		this.renderPreview();
-		this.notificationService.status(`已保存预设: ${safe}`, { hideAfter: 2500 });
+		const project = this.currentProject;
+		if (!project) { return; }
+		try {
+			const raw = await this.quickInputService.input({ prompt: '输入预设名称（将保存到 res/presets/<name>.json）', placeHolder: '日常' });
+			const safe = (raw ?? '').trim().replace(/[\\/:*?"<>|]+/g, '_').trim();
+			if (!safe) { return; }
+			const pf = joinFsPath(project.rootPath, 'res', 'presets', `${safe}.json`);
+			await this.service.backend.writeTextFile(pf, `${JSON.stringify(this.previewConfig, null, 2)}\n`);
+			if (this.currentProject !== project) { return; }
+			this.selectedPreset = safe;
+			await this.loadPresetList();
+			this.renderPreview();
+			this.notificationService.status(`已保存预设: ${safe}`, { hideAfter: 2500 });
+		} catch (err) {
+			this.notificationService.error(`保存预设失败: ${errorMessage(err)}`);
+		}
 	}
 
 	private addPhoneLabel(parent: HTMLElement, label: string, desc: string): void {
@@ -676,9 +805,9 @@ export class UiDesignerEditorPane extends EditorPane {
 			this.addPhoneLabel(col, label || key, desc);
 			const cb = append(row, $('input.al2-uid-p-switch', { type: 'checkbox' })) as HTMLInputElement;
 			cb.checked = Boolean(this.previewConfig[key] ?? item.default ?? false);
-			cb.addEventListener('change', () => {
+			this.previewDisposables.add(addDisposableListener(cb, 'change', () => {
 				if (key) { this.previewConfig[key] = cb.checked; this.updateConfigPre(); }
-			});
+			}));
 			return;
 		}
 		if (type === 'input' || type === 'text_input' || type === 'number') {
@@ -687,9 +816,9 @@ export class UiDesignerEditorPane extends EditorPane {
 			if (!isNum && item.multiline) {
 				const ta = append(card, $('textarea.al2-uid-p-inp', { rows: '3', placeholder: item.placeholder ?? '' })) as HTMLTextAreaElement;
 				ta.value = String(this.previewConfig[key] ?? item.default ?? '');
-				ta.addEventListener('input', () => {
+				this.previewDisposables.add(addDisposableListener(ta, 'input', () => {
 					if (key) { this.previewConfig[key] = ta.value; this.updateConfigPre(); }
-				});
+				}));
 			} else {
 				const inp = append(card, $('input.al2-uid-p-inp', {
 					type: isNum ? 'number' : 'text',
@@ -701,7 +830,7 @@ export class UiDesignerEditorPane extends EditorPane {
 					if (typeof item.step === 'number') { inp.step = String(item.step); }
 				}
 				inp.value = String(this.previewConfig[key] ?? item.default ?? '');
-				inp.addEventListener('input', () => {
+				this.previewDisposables.add(addDisposableListener(inp, 'input', () => {
 					if (!key) { return; }
 					if (isNum) {
 						const n = Number(inp.value);
@@ -713,7 +842,7 @@ export class UiDesignerEditorPane extends EditorPane {
 						this.previewConfig[key] = inp.value;
 					}
 					this.updateConfigPre();
-				});
+				}));
 			}
 			return;
 		}
@@ -739,14 +868,14 @@ export class UiDesignerEditorPane extends EditorPane {
 				step: String(step),
 			})) as HTMLInputElement;
 			range.value = String(init);
-			range.addEventListener('input', () => {
+			this.previewDisposables.add(addDisposableListener(range, 'input', () => {
 				const v = Math.max(minV, Math.min(maxV, Number(range.value)));
 				valEl.textContent = formatSliderVal(v, isInt, unit);
 				if (key) {
 					this.previewConfig[key] = isInt ? Math.round(v) : v;
 					this.updateConfigPre();
 				}
-			});
+			}));
 			return;
 		}
 		if (type === 'select' || type === 'dropdown') {
@@ -758,9 +887,9 @@ export class UiDesignerEditorPane extends EditorPane {
 				el.textContent = o.label;
 			}
 			sel.value = String(this.previewConfig[key] ?? item.default ?? opts[0]?.value ?? '');
-			sel.addEventListener('change', () => {
+			this.previewDisposables.add(addDisposableListener(sel, 'change', () => {
 				if (key) { this.previewConfig[key] = sel.value; this.updateConfigPre(); }
-			});
+			}));
 			return;
 		}
 		if (type === 'radio') {
@@ -774,9 +903,9 @@ export class UiDesignerEditorPane extends EditorPane {
 				const lbl = append(grp, $('label.al2-uid-p-opt'));
 				const rb = append(lbl, $('input', { type: 'radio', name: groupName, value: o.value })) as HTMLInputElement;
 				rb.checked = o.value === cur;
-				rb.addEventListener('change', () => {
+				this.previewDisposables.add(addDisposableListener(rb, 'change', () => {
 					if (rb.checked && key) { this.previewConfig[key] = o.value; this.updateConfigPre(); }
-				});
+				}));
 				append(lbl, $('span')).textContent = o.label;
 			}
 			return;
@@ -794,12 +923,12 @@ export class UiDesignerEditorPane extends EditorPane {
 				const lbl = append(grp, $('label.al2-uid-p-opt'));
 				const cb = append(lbl, $('input', { type: 'checkbox' })) as HTMLInputElement;
 				cb.checked = curSet.has(o.value);
-				cb.addEventListener('change', () => {
+				this.previewDisposables.add(addDisposableListener(cb, 'change', () => {
 					if (key) {
 						this.previewConfig[key] = boxes.filter(([b]) => b.checked).map(([, v]) => v);
 						this.updateConfigPre();
 					}
-				});
+				}));
 				append(lbl, $('span')).textContent = o.label;
 				boxes.push([cb, o.value]);
 			}
@@ -814,7 +943,8 @@ export class UiDesignerEditorPane extends EditorPane {
 		if (req.projectRoot) {
 			const found = this.service.getProjects().find(p => p.rootPath.toLowerCase() === req.projectRoot!.toLowerCase());
 			if (found) {
-				await this.loadProject(found);
+				// Re-opening the designer must never silently drop unsaved edits.
+				await this.loadProject(found, { keepDirtyEditsOfSameProject: true });
 				return;
 			}
 		}
@@ -823,10 +953,32 @@ export class UiDesignerEditorPane extends EditorPane {
 
 	override async setInput(input: EditorInput, options: IEditorOptions | undefined, context: IEditorOpenContext, token: CancellationToken): Promise<void> {
 		await super.setInput(input, options, context, token);
-		if (input instanceof UiDesignerEditorInput && input.pendingRequest) {
-			const req = input.pendingRequest;
-			input.pendingRequest = undefined;
-			await this.applyRequest(req);
+		if (input instanceof UiDesignerEditorInput) {
+			if (this.boundInput && this.boundInput !== input) {
+				this.boundInput.setSaveDelegate(undefined);
+			}
+			this.boundInput = input;
+			this.boundInputListener.value = input.onWillDispose(() => {
+				if (this.boundInput === input) {
+					this.boundInput = undefined;
+				}
+			});
+			input.setSaveDelegate({
+				save: () => this.saveSchema(),
+				revert: async () => {
+					// "Don't Save": drop edits; content is re-read from disk on the next load.
+					this.setDirty(false);
+					if (!this.disposed && this.currentProject) {
+						await this.loadProject(this.currentProject);
+					}
+				},
+			});
+			input.setDirty(this.dirty);
+			if (input.pendingRequest) {
+				const req = input.pendingRequest;
+				input.pendingRequest = undefined;
+				await this.applyRequest(req);
+			}
 		}
 	}
 
@@ -839,6 +991,10 @@ export class UiDesignerEditorPane extends EditorPane {
 	}
 
 	override dispose(): void {
+		this.disposed = true;
+		this.loadGen++;
+		this.boundInput?.setSaveDelegate(undefined);
+		this.boundInput = undefined;
 		if (this.renderTimer !== undefined) {
 			this.window.clearTimeout(this.renderTimer);
 		}

@@ -4,8 +4,10 @@
  *--------------------------------------------------------------------------------------------*/
 
 import './media/autoLua2.css';
-import { $, Dimension, append, clearNode } from '../../../../base/browser/dom.js';
+import { $, Dimension, addDisposableListener, append, clearNode, getWindow, scheduleAtNextAnimationFrame } from '../../../../base/browser/dom.js';
+import { RunOnceScheduler } from '../../../../base/common/async.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
+import { DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { IClipboardService } from '../../../../platform/clipboard/common/clipboardService.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
@@ -14,10 +16,12 @@ import { IStorageService } from '../../../../platform/storage/common/storage.js'
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
 import { UiNodeInfo } from '../../../../platform/autolua2/common/autolua2TypesModel.js';
+import { luaQuote } from '../../../../platform/autolua2/common/luaString.js';
 import { EditorPane } from '../../../browser/parts/editor/editorPane.js';
 import { IEditorOpenContext } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { IEditorGroup } from '../../../services/editor/common/editorGroupsService.js';
+import { createAl2Button, errorMessage, fillSelectOptions } from './autoLua2DomHelpers.js';
 import { IAutoLua2WorkbenchService } from './autoLua2Service.js';
 import { INodeInspectorOpenRequest, NodeInspectorEditorInput } from './nodeInspectorEditorInput.js';
 
@@ -32,10 +36,6 @@ interface IndexedNode {
 function shortClass(clazz: string): string {
 	const idx = clazz.lastIndexOf('.');
 	return idx >= 0 ? clazz.slice(idx + 1) : (clazz || 'Node');
-}
-
-function luaQuote(value: string): string {
-	return JSON.stringify(value);
 }
 
 function buildSelectorExpr(node: UiNodeInfo): string {
@@ -96,6 +96,13 @@ export class NodeInspectorEditorPane extends EditorPane {
 	private selectedId: number | null = null;
 	private hoveredId: number | null = null;
 	private capturing = false;
+	private disposed = false;
+
+	private readonly filterDebounce = this._register(new RunOnceScheduler(() => this.renderTree(false), 120));
+	private readonly mouseMoveRaf = this._register(new MutableDisposable());
+	private pendingMouseClient: { x: number; y: number } | undefined;
+	private readonly treeDisposables = this._register(new DisposableStore());
+	private readonly detailsDisposables = this._register(new DisposableStore());
 
 	// Current canvas draw transform (image -> CSS pixels)
 	private drawX = 0;
@@ -123,25 +130,28 @@ export class NodeInspectorEditorPane extends EditorPane {
 		this.deviceSelect = append(bar, $('select.al2-inp.al2-ni-dev-sel', { title: '选择目标设备' })) as HTMLSelectElement;
 		const btnRefresh = append(bar, $('button.al2-btn.icon', { title: '刷新 ADB 设备' })) as HTMLButtonElement;
 		append(btnRefresh, $('span.codicon.codicon-refresh'));
-		btnRefresh.addEventListener('click', () => void this.commandService.executeCommand('autolua2.device.refresh'));
+		this._register(addDisposableListener(btnRefresh, 'click', () => {
+			void this.commandService.executeCommand('autolua2.device.refresh');
+		}));
 
-		this.btnCapture = append(bar, $('button.al2-btn.primary')) as HTMLButtonElement;
-		append(this.btnCapture, $('span.codicon.codicon-list-tree'));
-		append(this.btnCapture, $('span')).textContent = '抓取屏幕与节点树';
-		this.btnCapture.addEventListener('click', () => void this.captureNow());
+		this.btnCapture = createAl2Button(bar, this._store, '抓取屏幕与节点树', () => void this.captureNow(), {
+			icon: 'list-tree',
+			cls: '.primary',
+		});
 
 		this.searchInput = append(bar, $('input.al2-inp.al2-ni-search', {
 			type: 'search',
 			placeholder: '搜索 text / id / desc / class...',
 		})) as HTMLInputElement;
-		this.searchInput.addEventListener('input', () => this.renderTree(false));
+		this._register(addDisposableListener(this.searchInput, 'input', () => this.filterDebounce.schedule()));
 
 		const clkLbl = append(bar, $('label.al2-build-check'));
 		this.clickableOnlyCheck = append(clkLbl, $('input', { type: 'checkbox' })) as HTMLInputElement;
-		this.clickableOnlyCheck.addEventListener('change', () => {
+		this._register(addDisposableListener(this.clickableOnlyCheck, 'change', () => {
+			this.filterDebounce.cancel();
 			this.renderTree(false);
 			this.drawCanvas();
-		});
+		}));
 		append(clkLbl, $('span')).textContent = '仅可点击';
 
 		this.statusSpan = append(bar, $('span.al2-ni-status.al2-flex1'));
@@ -151,14 +161,16 @@ export class NodeInspectorEditorPane extends EditorPane {
 		const body = append(this.shell, $('.al2-ni-body'));
 		this.stageEl = append(body, $('.al2-ni-stage'));
 		this.canvas = append(this.stageEl, $('canvas.al2-ni-canvas')) as HTMLCanvasElement;
-		this.canvas.addEventListener('mousemove', e => this.onCanvasMouseMove(e));
-		this.canvas.addEventListener('mouseleave', () => {
+		this._register(addDisposableListener(this.canvas, 'mousemove', (e: MouseEvent) => this.onCanvasMouseMove(e)));
+		this._register(addDisposableListener(this.canvas, 'mouseleave', () => {
+			this.pendingMouseClient = undefined;
+			this.mouseMoveRaf.clear();
 			if (this.hoveredId !== null) {
 				this.hoveredId = null;
 				this.drawCanvas();
 			}
-		});
-		this.canvas.addEventListener('click', e => this.onCanvasClick(e));
+		}));
+		this._register(addDisposableListener(this.canvas, 'click', (e: MouseEvent) => this.onCanvasClick(e)));
 
 		const side = append(body, $('.al2-ni-side'));
 		append(side, $('.al2-ni-sec-title')).textContent = '控件树';
@@ -171,33 +183,27 @@ export class NodeInspectorEditorPane extends EditorPane {
 		append(codeHdr, $('span')).textContent = 'UiSelector 代码';
 		const selOnlyLbl = append(codeHdr, $('label.al2-build-check.xs'));
 		this.selectorOnlyCheck = append(selOnlyLbl, $('input', { type: 'checkbox' })) as HTMLInputElement;
-		this.selectorOnlyCheck.addEventListener('change', () => this.renderCode());
+		this._register(addDisposableListener(this.selectorOnlyCheck, 'change', () => this.renderCode()));
 		append(selOnlyLbl, $('span')).textContent = '仅选择器';
 
 		this.codePre = append(side, $('pre.al2-ni-code')) as HTMLPreElement;
 		const codeBtns = append(side, $('.al2-row.al2-ni-code-btns'));
-		this.btnCopy = append(codeBtns, $('button.al2-btn.al2-flex1')) as HTMLButtonElement;
-		append(this.btnCopy, $('span.codicon.codicon-copy'));
-		append(this.btnCopy, $('span')).textContent = '复制代码';
-		this.btnCopy.addEventListener('click', () => {
+		this.btnCopy = createAl2Button(codeBtns, this._store, '复制代码', () => {
 			const text = this.codePre.textContent ?? '';
 			if (!text) { return; }
-			void this.clipboardService.writeText(text).then(() => {
+			this.clipboardService.writeText(text).then(() => {
 				this.notificationService.status('已复制 UiSelector 代码', { hideAfter: 2000 });
-			});
-		});
+			}, err => this.notificationService.error(`复制代码失败: ${errorMessage(err)}`));
+		}, { icon: 'copy', cls: '.al2-flex1' });
 
-		this.btnInsert = append(codeBtns, $('button.al2-btn.primary.al2-flex1')) as HTMLButtonElement;
-		append(this.btnInsert, $('span.codicon.codicon-arrow-right'));
-		append(this.btnInsert, $('span')).textContent = '插入编辑器';
-		this.btnInsert.addEventListener('click', () => {
+		this.btnInsert = createAl2Button(codeBtns, this._store, '插入编辑器', () => {
 			const text = this.codePre.textContent ?? '';
 			if (!text) { return; }
-			void this.service.insertCodeIntoLastEditor(text).then(res => {
+			this.service.insertCodeIntoLastEditor(text).then(res => {
 				if (res.ok) { this.notificationService.info(res.message); }
 				else { this.notificationService.warn(res.message); }
-			});
-		});
+			}, err => this.notificationService.error(`插入编辑器失败: ${errorMessage(err)}`));
+		}, { icon: 'arrow-right', cls: '.primary.al2-flex1' });
 
 		this._register(this.service.onDidChange(() => this.syncDevices()));
 		this._register(this.service.onDidNodeInspectorRequest(req => this.applyRequest(req)));
@@ -211,21 +217,19 @@ export class NodeInspectorEditorPane extends EditorPane {
 	private syncDevices(preferredId?: string): void {
 		const devices = this.service.getDevices();
 		const prev = preferredId ?? this.deviceSelect.value;
-		clearNode(this.deviceSelect);
-		for (const d of devices) {
-			const opt = append(this.deviceSelect, $('option', { value: d.id })) as HTMLOptionElement;
-			const tag = d.connected ? '协议 v2' : d.adbSerial ? 'ADB' : '未连接';
-			opt.textContent = `${d.name} (${tag})`;
-		}
-		if (devices.length === 0) {
-			append(this.deviceSelect, $('option', { value: '' })).textContent = '无可用设备';
-			return;
-		}
 		const target = devices.find(d => d.id === prev)
 			?? this.service.getActiveDevice()
 			?? devices.find(d => Boolean(d.adbSerial))
 			?? devices[0];
-		this.deviceSelect.value = target.id;
+		fillSelectOptions(
+			this.deviceSelect,
+			devices.map(d => {
+				const tag = d.connected ? '协议 v2' : d.adbSerial ? 'ADB' : '未连接';
+				return { value: d.id, label: `${d.name} (${tag})` };
+			}),
+			target?.id,
+			'无可用设备',
+		);
 	}
 
 	private indexTree(root: UiNodeInfo | null): void {
@@ -267,6 +271,7 @@ export class NodeInspectorEditorPane extends EditorPane {
 		this.statusSpan.textContent = '正在抓取屏幕截图与控件树...';
 		try {
 			const res = await this.service.backend.dumpUiHierarchy(deviceId);
+			if (this.disposed) { return; }
 			this.indexTree(res.root);
 			await new Promise<void>((resolve, reject) => {
 				const img = new this.window.Image();
@@ -277,6 +282,7 @@ export class NodeInspectorEditorPane extends EditorPane {
 				img.onerror = () => reject(new Error('截图解码失败'));
 				img.src = `data:${res.mimeType ?? 'image/png'};base64,${res.pngBase64}`;
 			});
+			if (this.disposed) { return; }
 			const via = res.method === 'debug' ? '协议 v2' : 'ADB';
 			this.statusSpan.textContent = `已抓取 ${this.allNodes.length} 个节点 (${via}) · ${this.image?.naturalWidth ?? 0}×${this.image?.naturalHeight ?? 0}`;
 			this.renderTree(false);
@@ -284,20 +290,23 @@ export class NodeInspectorEditorPane extends EditorPane {
 			this.renderCode();
 			this.drawCanvas();
 		} catch (err) {
-			const msg = err instanceof Error ? err.message : String(err);
+			if (this.disposed) { return; }
+			const msg = errorMessage(err);
 			this.statusSpan.textContent = `抓取失败: ${msg}`;
 			this.notificationService.error(`节点抓取失败: ${msg}`);
 		} finally {
 			this.capturing = false;
-			this.btnCapture.disabled = false;
+			if (!this.disposed) {
+				this.btnCapture.disabled = false;
+			}
 		}
 	}
 
-	private canvasPointToImage(e: MouseEvent): { x: number; y: number } | undefined {
+	private canvasPointToImage(clientX: number, clientY: number): { x: number; y: number } | undefined {
 		if (!this.image || this.drawScale <= 0) { return undefined; }
 		const rect = this.canvas.getBoundingClientRect();
-		const cx = e.clientX - rect.left;
-		const cy = e.clientY - rect.top;
+		const cx = clientX - rect.left;
+		const cy = clientY - rect.top;
 		const ix = (cx - this.drawX) / this.drawScale;
 		const iy = (cy - this.drawY) / this.drawScale;
 		if (ix < 0 || iy < 0 || ix > this.image.naturalWidth || iy > this.image.naturalHeight) {
@@ -327,17 +336,26 @@ export class NodeInspectorEditorPane extends EditorPane {
 	}
 
 	private onCanvasMouseMove(e: MouseEvent): void {
-		const pt = this.canvasPointToImage(e);
-		const hit = pt ? this.hitTestNode(pt.x, pt.y) : null;
-		const nextId = hit ? hit.id : null;
-		if (nextId !== this.hoveredId) {
-			this.hoveredId = nextId;
-			this.drawCanvas();
+		this.pendingMouseClient = { x: e.clientX, y: e.clientY };
+		if (!this.mouseMoveRaf.value) {
+			this.mouseMoveRaf.value = scheduleAtNextAnimationFrame(getWindow(this.canvas), () => {
+				this.mouseMoveRaf.clear();
+				const pos = this.pendingMouseClient;
+				this.pendingMouseClient = undefined;
+				if (!pos || this.disposed) { return; }
+				const pt = this.canvasPointToImage(pos.x, pos.y);
+				const hit = pt ? this.hitTestNode(pt.x, pt.y) : null;
+				const nextId = hit ? hit.id : null;
+				if (nextId !== this.hoveredId) {
+					this.hoveredId = nextId;
+					this.drawCanvas();
+				}
+			});
 		}
 	}
 
 	private onCanvasClick(e: MouseEvent): void {
-		const pt = this.canvasPointToImage(e);
+		const pt = this.canvasPointToImage(e.clientX, e.clientY);
 		const hit = pt ? this.hitTestNode(pt.x, pt.y) : null;
 		if (hit) {
 			this.selectNode(hit.id, true);
@@ -367,6 +385,8 @@ export class NodeInspectorEditorPane extends EditorPane {
 	}
 
 	private renderTree(scrollSelected: boolean): void {
+		this.filterDebounce.cancel();
+		this.treeDisposables.clear();
 		clearNode(this.treeEl);
 		this.rowById.clear();
 		if (!this.rootIndexed) {
@@ -385,12 +405,12 @@ export class NodeInspectorEditorPane extends EditorPane {
 			const isOpen = this.expandedIds.has(item.id);
 			const twisty = append(row, $(`span.codicon.codicon-${hasChildren ? (isOpen ? 'chevron-down' : 'chevron-right') : 'blank'}`));
 			if (hasChildren) {
-				twisty.addEventListener('click', e => {
+				this.treeDisposables.add(addDisposableListener(twisty, 'click', (e: MouseEvent) => {
 					e.stopPropagation();
 					if (this.expandedIds.has(item.id)) { this.expandedIds.delete(item.id); }
 					else { this.expandedIds.add(item.id); }
 					this.renderTree(false);
-				});
+				}));
 			}
 			append(row, $('span.al2-ni-cls')).textContent = shortClass(n.className);
 			if (n.text) {
@@ -404,13 +424,13 @@ export class NodeInspectorEditorPane extends EditorPane {
 			if (n.clickable) {
 				append(row, $('span.al2-ni-tag')).textContent = 'click';
 			}
-			row.addEventListener('click', () => this.selectNode(item.id, false));
-			row.addEventListener('mouseenter', () => {
+			this.treeDisposables.add(addDisposableListener(row, 'click', () => this.selectNode(item.id, false)));
+			this.treeDisposables.add(addDisposableListener(row, 'mouseenter', () => {
 				if (this.hoveredId !== item.id) {
 					this.hoveredId = item.id;
 					this.drawCanvas();
 				}
-			});
+			}));
 			this.rowById.set(item.id, row);
 
 			if (hasChildren && isOpen) {
@@ -439,6 +459,7 @@ export class NodeInspectorEditorPane extends EditorPane {
 	}
 
 	private renderDetails(): void {
+		this.detailsDisposables.clear();
 		clearNode(this.attrsEl);
 		const item = this.selectedId !== null ? this.nodeById.get(this.selectedId) : undefined;
 		if (!item) {
@@ -471,11 +492,11 @@ export class NodeInspectorEditorPane extends EditorPane {
 			const valEl = append(r, $('span.al2-ni-attr-v', { title: v || '(空)' }));
 			valEl.textContent = v || '—';
 			if (v) {
-				valEl.addEventListener('click', () => {
-					void this.clipboardService.writeText(v).then(() => {
+				this.detailsDisposables.add(addDisposableListener(valEl, 'click', () => {
+					this.clipboardService.writeText(v).then(() => {
 						this.notificationService.status(`已复制 ${k}`, { hideAfter: 1500 });
-					});
-				});
+					}, err => this.notificationService.error(`复制属性失败: ${errorMessage(err)}`));
+				}));
 			}
 		}
 	}
@@ -590,5 +611,11 @@ export class NodeInspectorEditorPane extends EditorPane {
 
 	override focus(): void {
 		this.shell?.focus();
+	}
+
+	override dispose(): void {
+		this.disposed = true;
+		this.pendingMouseClient = undefined;
+		super.dispose();
 	}
 }

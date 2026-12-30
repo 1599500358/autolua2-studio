@@ -4,9 +4,10 @@
  *--------------------------------------------------------------------------------------------*/
 
 import './media/autoLua2.css';
-import { $, append, clearNode } from '../../../../base/browser/dom.js';
+import { $, addDisposableListener, append, clearNode } from '../../../../base/browser/dom.js';
 import { Action, IAction, Separator } from '../../../../base/common/actions.js';
 import { Codicon } from '../../../../base/common/codicons.js';
+import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { localize } from '../../../../nls.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
@@ -22,7 +23,7 @@ import { ITelemetryService } from '../../../../platform/telemetry/common/telemet
 import { registerIcon } from '../../../../platform/theme/common/iconRegistry.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
-import { IAutoLua2DirEntry } from '../../../../platform/autolua2/common/autolua2.js';
+import { DEFAULT_DEBUG_PORT, IAutoLua2DirEntry } from '../../../../platform/autolua2/common/autolua2.js';
 import { AleState, AutoLuaProject, ManagedDevice, formatAleState } from '../../../../platform/autolua2/common/autolua2TypesModel.js';
 import { IViewPaneOptions, ViewPane } from '../../../browser/parts/views/viewPane.js';
 import { ViewPaneContainer } from '../../../browser/parts/views/viewPaneContainer.js';
@@ -30,6 +31,7 @@ import { IViewDescriptorService } from '../../../common/views.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
 import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
+import { IAl2DisposableSink } from './autoLua2DomHelpers.js';
 import { IAutoLua2WorkbenchService, isWorkerBusyState, toFileUri } from './autoLua2Service.js';
 
 export const AUTOLUA2_VIEWLET_ID = 'workbench.view.autolua2';
@@ -71,28 +73,29 @@ export class AutoLua2ViewPaneContainer extends ViewPaneContainer {
 	}
 }
 
-function makeIconBtn(iconClass: string, title: string, onClick: (e: MouseEvent) => void, extraClass = ''): HTMLButtonElement {
+function makeIconBtn(disposables: IAl2DisposableSink, iconClass: string, title: string, onClick: (e: MouseEvent) => void, extraClass = ''): HTMLButtonElement {
 	const btn = $('button.al2-btn.icon' + extraClass, { title }) as HTMLButtonElement;
 	append(btn, $(`span.codicon.codicon-${iconClass}`));
-	btn.addEventListener('click', e => {
+	disposables.add(addDisposableListener(btn, 'click', (e: MouseEvent) => {
 		e.stopPropagation();
 		onClick(e);
-	});
+	}));
 	return btn;
 }
 
-function makeActionBtn(label: string, iconClass: string, onClick: () => void, cls = ''): HTMLButtonElement {
+function makeActionBtn(disposables: IAl2DisposableSink, label: string, iconClass: string, onClick: () => void, cls = ''): HTMLButtonElement {
 	const btn = $('button.al2-btn' + cls) as HTMLButtonElement;
 	append(btn, $(`span.codicon.codicon-${iconClass}`));
 	const span = append(btn, $('span'));
 	span.textContent = label;
-	btn.addEventListener('click', onClick);
+	disposables.add(addDisposableListener(btn, 'click', onClick));
 	return btn;
 }
 
 export class AutoLua2ControlViewPane extends ViewPane {
 
 	private bodyEl: HTMLElement | undefined;
+	private readonly contentDisposables = this._register(new DisposableStore());
 
 	constructor(
 		options: IViewPaneOptions,
@@ -126,6 +129,7 @@ export class AutoLua2ControlViewPane extends ViewPane {
 		if (!this.bodyEl) {
 			return;
 		}
+		this.contentDisposables.clear();
 		clearNode(this.bodyEl);
 		const proj = this.service.getActiveProject();
 		const dev = this.service.getActiveDevice();
@@ -137,7 +141,7 @@ export class AutoLua2ControlViewPane extends ViewPane {
 		const kvProj = append(statusCard, $('.al2-kv', { title: '点击切换活动项目' }));
 		append(kvProj, $('span.al2-kv-label')).textContent = '活动项目';
 		append(kvProj, $('span.al2-kv-val')).textContent = proj ? `${proj.name} v${proj.version}` : '点击选择 / 新建';
-		kvProj.addEventListener('click', () => this.exec('autolua2.project.selectActive'));
+		this.contentDisposables.add(addDisposableListener(kvProj, 'click', () => this.exec('autolua2.project.selectActive')));
 
 		const kvDev = append(statusCard, $('.al2-kv', { title: '点击切换活动设备' }));
 		append(kvDev, $('span.al2-kv-label')).textContent = '活动设备';
@@ -150,7 +154,7 @@ export class AutoLua2ControlViewPane extends ViewPane {
 		}
 		const devText = append(devVal, $('span'));
 		devText.textContent = dev ? dev.name : '点击选择 / 添加';
-		kvDev.addEventListener('click', () => this.exec('autolua2.device.selectActive'));
+		this.contentDisposables.add(addDisposableListener(kvDev, 'click', () => this.exec('autolua2.device.selectActive')));
 
 		const kvState = append(statusCard, $('.al2-kv'));
 		append(kvState, $('span.al2-kv-label')).textContent = '引擎状态';
@@ -160,17 +164,18 @@ export class AutoLua2ControlViewPane extends ViewPane {
 
 		const runGrid = append(this.bodyEl, $('.al2-btn-grid'));
 		if (busy) {
-			append(runGrid, makeActionBtn('停止脚本', 'debug-stop', () => this.exec('autolua2.script.stop'), '.primary.full'));
-			append(runGrid, makeActionBtn(paused ? '恢复脚本' : '暂停脚本', paused ? 'debug-continue' : 'debug-pause', () => this.exec(paused ? 'autolua2.script.resume' : 'autolua2.script.pause'), '.full'));
+			append(runGrid, makeActionBtn(this.contentDisposables, '停止脚本', 'debug-stop', () => this.exec('autolua2.script.stop'), '.primary.full'));
+			append(runGrid, makeActionBtn(this.contentDisposables, paused ? '恢复脚本' : '暂停脚本', paused ? 'debug-continue' : 'debug-pause', () => this.exec(paused ? 'autolua2.script.resume' : 'autolua2.script.pause'), '.full'));
 		} else {
-			append(runGrid, makeActionBtn('运行项目', 'play', () => this.exec('autolua2.script.runProject'), '.primary'));
-			append(runGrid, makeActionBtn('断点调试', 'debug-alt', () => this.exec('autolua2.script.debugProject'), '.primary'));
+			append(runGrid, makeActionBtn(this.contentDisposables, '运行项目', 'play', () => this.exec('autolua2.script.runProject'), '.primary'));
+			append(runGrid, makeActionBtn(this.contentDisposables, '断点调试', 'debug-alt', () => this.exec('autolua2.script.debugProject'), '.primary'));
 		}
-		append(runGrid, makeActionBtn('图色助手', 'symbol-color', () => this.exec('autolua2.colorAssistant.open')));
-		append(runGrid, makeActionBtn('节点检视', 'list-tree', () => this.exec('autolua2.nodeInspector.open')));
-		append(runGrid, makeActionBtn('打包独立 APK', 'package', () => this.exec('autolua2.project.buildApk')));
-		append(runGrid, makeActionBtn('热推独立 App', 'cloud-upload', () => this.exec('autolua2.script.deploy')));
-		append(runGrid, makeActionBtn('查看输出日志', 'output', () => this.exec('autolua2.logs.show'), '.full'));
+		append(runGrid, makeActionBtn(this.contentDisposables, '图色助手', 'symbol-color', () => this.exec('autolua2.colorAssistant.open')));
+		append(runGrid, makeActionBtn(this.contentDisposables, 'OCR 测试', 'search', () => this.exec('autolua2.colorAssistant.openOcr')));
+		append(runGrid, makeActionBtn(this.contentDisposables, '节点检视', 'list-tree', () => this.exec('autolua2.nodeInspector.open')));
+		append(runGrid, makeActionBtn(this.contentDisposables, '打包独立 APK', 'package', () => this.exec('autolua2.project.buildApk')));
+		append(runGrid, makeActionBtn(this.contentDisposables, '热推独立 App', 'cloud-upload', () => this.exec('autolua2.script.deploy')));
+		append(runGrid, makeActionBtn(this.contentDisposables, '查看输出日志', 'output', () => this.exec('autolua2.logs.show')));
 	}
 }
 
@@ -179,6 +184,7 @@ export class AutoLua2ProjectsViewPane extends ViewPane {
 	private bodyEl: HTMLElement | undefined;
 	private readonly expandedDirs = new Set<string>();
 	private readonly dirCache = new Map<string, IAutoLua2DirEntry[]>();
+	private readonly contentDisposables = this._register(new DisposableStore());
 
 	constructor(
 		options: IViewPaneOptions,
@@ -215,8 +221,13 @@ export class AutoLua2ProjectsViewPane extends ViewPane {
 			return;
 		}
 		this.expandedDirs.add(dirPath);
-		const entries = await this.service.backend.readDirectory(dirPath);
-		this.dirCache.set(dirPath, entries);
+		try {
+			const entries = await this.service.backend.readDirectory(dirPath);
+			this.dirCache.set(dirPath, entries);
+		} catch (err) {
+			this.expandedDirs.delete(dirPath);
+			this.service.logError(`读取目录失败 [${dirPath}]`, err);
+		}
 		this.renderContent();
 	}
 
@@ -238,8 +249,9 @@ export class AutoLua2ProjectsViewPane extends ViewPane {
 			new Action('types', '生成/更新 Lua API 类型提示', undefined, true, run('autolua2.project.installTypes')),
 			new Action('newFile', '新建 Lua 脚本/模块', undefined, true, run('autolua2.project.newFile')),
 			new Separator(),
+			new Action('openExplorer', '在侧边栏 Explorer 中显示', undefined, true, run('autolua2.project.openInExplorer')),
 			new Action('openWin', '在新窗口打开项目', undefined, true, run('autolua2.project.openInNewWindow')),
-			new Action('reveal', '在资源管理器中显示', undefined, true, run('autolua2.project.revealInExplorer')),
+			new Action('reveal', '在系统文件夹中显示', undefined, true, run('autolua2.project.revealInExplorer')),
 		];
 		if (proj.source === 'external') {
 			actions.push(new Separator(), new Action('remove', '从列表移除项目', undefined, true, run('autolua2.project.removeExternal')));
@@ -261,14 +273,14 @@ export class AutoLua2ProjectsViewPane extends ViewPane {
 			const isOpen = entry.isDir && this.expandedDirs.has(entry.fullPath);
 			append(row, $(`span.codicon.codicon-${entry.isDir ? (isOpen ? 'chevron-down' : 'chevron-right') : 'file-code'}`));
 			append(row, $('span.al2-tree-label')).textContent = entry.name;
-			row.addEventListener('click', () => {
+			this.contentDisposables.add(addDisposableListener(row, 'click', () => {
 				if (entry.isDir) {
 					void this.toggleDir(entry.fullPath);
 				} else {
 					void this.editorService.openEditor({ resource: toFileUri(entry.fullPath) });
 				}
-			});
-			row.addEventListener('contextmenu', e => {
+			}));
+			this.contentDisposables.add(addDisposableListener(row, 'contextmenu', (e: MouseEvent) => {
 				e.preventDefault();
 				this.contextMenuService.showContextMenu({
 					getAnchor: () => ({ x: e.clientX, y: e.clientY }),
@@ -276,7 +288,7 @@ export class AutoLua2ProjectsViewPane extends ViewPane {
 						new Action('revealFile', '在资源管理器中显示', undefined, true, () => this.commandService.executeCommand('revealFileInOS', toFileUri(entry.fullPath))),
 					],
 				});
-			});
+			}));
 			if (isOpen) {
 				this.renderEntries(box, entry.fullPath);
 			}
@@ -287,6 +299,7 @@ export class AutoLua2ProjectsViewPane extends ViewPane {
 		if (!this.bodyEl) {
 			return;
 		}
+		this.contentDisposables.clear();
 		clearNode(this.bodyEl);
 		const projects = this.service.getProjects();
 		const activeId = this.service.getActiveProject()?.id;
@@ -294,8 +307,8 @@ export class AutoLua2ProjectsViewPane extends ViewPane {
 		if (projects.length === 0) {
 			const empty = append(this.bodyEl, $('.al2-empty'));
 			append(empty, $('div')).textContent = '尚未发现 AutoLua2 项目（需包含 package.json 与 src/main.lua）';
-			append(empty, makeActionBtn('新建 AutoLua2 项目', 'new-folder', () => void this.commandService.executeCommand('autolua2.project.create'), '.primary'));
-			append(empty, makeActionBtn('添加已有项目目录', 'folder-opened', () => void this.commandService.executeCommand('autolua2.project.addExternal')));
+			append(empty, makeActionBtn(this.contentDisposables, '新建 AutoLua2 项目', 'new-folder', () => void this.commandService.executeCommand('autolua2.project.create'), '.primary'));
+			append(empty, makeActionBtn(this.contentDisposables, '添加已有项目目录', 'folder-opened', () => void this.commandService.executeCommand('autolua2.project.addExternal')));
 			return;
 		}
 
@@ -309,20 +322,20 @@ export class AutoLua2ProjectsViewPane extends ViewPane {
 			append(row, $('span.al2-tree-desc')).textContent = `v${proj.version}${isActive ? ' · 活动' : ''}`;
 			const acts = append(row, $('.al2-row-actions'));
 			if (!isActive) {
-				append(acts, makeIconBtn('check', '设为活动项目', () => void this.commandService.executeCommand('autolua2.project.setActive', proj)));
+				append(acts, makeIconBtn(this.contentDisposables, 'check', '设为活动项目', () => void this.commandService.executeCommand('autolua2.project.setActive', proj)));
 			}
-			append(acts, makeIconBtn('cloud-upload', '热推到独立 App (ADB)', () => void this.commandService.executeCommand('autolua2.script.deploy', proj)));
-			append(acts, makeIconBtn('ellipsis', '更多操作', e => this.showProjectMenu(e, proj)));
+			append(acts, makeIconBtn(this.contentDisposables, 'cloud-upload', '热推到独立 App (ADB)', () => void this.commandService.executeCommand('autolua2.script.deploy', proj)));
+			append(acts, makeIconBtn(this.contentDisposables, 'ellipsis', '更多操作', e => this.showProjectMenu(e, proj)));
 
-			row.addEventListener('click', () => void this.toggleDir(proj.rootPath));
-			row.addEventListener('contextmenu', e => this.showProjectMenu(e, proj));
+			this.contentDisposables.add(addDisposableListener(row, 'click', () => void this.toggleDir(proj.rootPath)));
+			this.contentDisposables.add(addDisposableListener(row, 'contextmenu', (e: MouseEvent) => this.showProjectMenu(e, proj)));
 
 			if (isOpen) {
 				if (!this.dirCache.has(proj.rootPath)) {
 					void this.service.backend.readDirectory(proj.rootPath).then(list => {
 						this.dirCache.set(proj.rootPath, list);
 						this.renderContent();
-					});
+					}, err => this.service.logError(`读取项目目录失败 [${proj.name}]`, err));
 				} else {
 					this.renderEntries(this.bodyEl, proj.rootPath);
 				}
@@ -335,6 +348,7 @@ export class AutoLua2DevicesViewPane extends ViewPane {
 
 	private bodyEl: HTMLElement | undefined;
 	private readonly expandedIds = new Set<string>();
+	private readonly contentDisposables = this._register(new DisposableStore());
 
 	constructor(
 		options: IViewPaneOptions,
@@ -418,16 +432,17 @@ export class AutoLua2DevicesViewPane extends ViewPane {
 		if (!this.bodyEl) {
 			return;
 		}
+		this.contentDisposables.clear();
 		clearNode(this.bodyEl);
 		const devices = this.service.getDevices();
 		const activeId = this.service.getActiveDevice()?.id;
 
 		if (devices.length === 0) {
 			const empty = append(this.bodyEl, $('.al2-empty'));
-			append(empty, $('div')).textContent = '尚未发现设备。请启动模拟器/连接 USB，或在手机 AutoLua2 Agent 中开启调试服务（默认 8176）。';
-			append(empty, makeActionBtn('添加 TCP / 无线 ADB 设备', 'add', () => void this.commandService.executeCommand('autolua2.device.add'), '.primary'));
-			append(empty, makeActionBtn('扫描局域网设备 (UDP)', 'radio-tower', () => void this.commandService.executeCommand('autolua2.device.discover')));
-			append(empty, makeActionBtn('刷新 ADB 设备', 'refresh', () => void this.commandService.executeCommand('autolua2.device.refresh')));
+			append(empty, $('div')).textContent = `尚未发现设备。请启动模拟器/连接 USB，或在手机 AutoLua2 Agent 中开启调试服务（默认 ${DEFAULT_DEBUG_PORT}）。`;
+			append(empty, makeActionBtn(this.contentDisposables, '添加 TCP / 无线 ADB 设备', 'add', () => void this.commandService.executeCommand('autolua2.device.add'), '.primary'));
+			append(empty, makeActionBtn(this.contentDisposables, '扫描局域网设备 (UDP)', 'radio-tower', () => void this.commandService.executeCommand('autolua2.device.discover')));
+			append(empty, makeActionBtn(this.contentDisposables, '刷新 ADB 设备', 'refresh', () => void this.commandService.executeCommand('autolua2.device.refresh')));
 			return;
 		}
 
@@ -451,24 +466,24 @@ export class AutoLua2DevicesViewPane extends ViewPane {
 
 			const acts = append(row, $('.al2-row-actions'));
 			if (dev.connected) {
-				append(acts, makeIconBtn('debug-disconnect', '断开连接', () => void this.commandService.executeCommand('autolua2.device.disconnect', dev)));
+				append(acts, makeIconBtn(this.contentDisposables, 'debug-disconnect', '断开连接', () => void this.commandService.executeCommand('autolua2.device.disconnect', dev)));
 			} else if (dev.origin === 'adb') {
-				append(acts, makeIconBtn('link', '连接设备（未安装时自动安装 AutoLua2 Agent 并连接）', () => void this.commandService.executeCommand('autolua2.device.adbForwardConnect', dev)));
+				append(acts, makeIconBtn(this.contentDisposables, 'link', '连接设备（未安装时自动安装 AutoLua2 Agent 并连接）', () => void this.commandService.executeCommand('autolua2.device.adbForwardConnect', dev)));
 			} else {
-				append(acts, makeIconBtn('plug', '连接调试服务', () => void this.commandService.executeCommand('autolua2.device.connect', dev)));
+				append(acts, makeIconBtn(this.contentDisposables, 'plug', '连接调试服务', () => void this.commandService.executeCommand('autolua2.device.connect', dev)));
 			}
-			append(acts, makeIconBtn('device-camera', '截图取色', () => void this.commandService.executeCommand('autolua2.colorAssistant.captureAndOpen', dev)));
-			append(acts, makeIconBtn('ellipsis', '更多操作', e => this.showDeviceMenu(e, dev)));
+			append(acts, makeIconBtn(this.contentDisposables, 'device-camera', '截图取色', () => void this.commandService.executeCommand('autolua2.colorAssistant.captureAndOpen', dev)));
+			append(acts, makeIconBtn(this.contentDisposables, 'ellipsis', '更多操作', e => this.showDeviceMenu(e, dev)));
 
-			row.addEventListener('click', () => {
+			this.contentDisposables.add(addDisposableListener(row, 'click', () => {
 				if (this.expandedIds.has(dev.id)) {
 					this.expandedIds.delete(dev.id);
 				} else {
 					this.expandedIds.add(dev.id);
 				}
 				this.renderContent();
-			});
-			row.addEventListener('contextmenu', e => this.showDeviceMenu(e, dev));
+			}));
+			this.contentDisposables.add(addDisposableListener(row, 'contextmenu', (e: MouseEvent) => this.showDeviceMenu(e, dev)));
 
 			if (isOpen) {
 				const box = append(this.bodyEl, $('.al2-tree-children'));
